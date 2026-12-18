@@ -1,10 +1,8 @@
 #include "spatial/spatial_types.hpp"
 
-#include "duckdb/common/type_visitor.hpp"
-#include "duckdb/common/types/geometry_crs.hpp"
-#include "duckdb/main/extension/extension_loader.hpp"
+#include "spatial/compat/compat_function.hpp"
 
-namespace duckdb {
+namespace spatial {
 
 LogicalType GeoTypes::POINT_2D() {
 	return LogicalType::STRUCT({{"x", LogicalType::DOUBLE}, {"y", LogicalType::DOUBLE}}).WithAlias("POINT_2D");
@@ -63,13 +61,7 @@ LogicalType GeoTypes::POLYGON_3D() {
 }
 
 LogicalType GeoTypes::CreateEnumType(const string &name, const vector<string> &members) {
-	auto varchar_vector = Vector(LogicalType::VARCHAR, members.size());
-	auto varchar_data = FlatVector::GetDataMutable<string_t>(varchar_vector);
-	for (idx_t i = 0; i < members.size(); i++) {
-		auto str = string_t(members[i]);
-		varchar_data[i] = str.IsInlined() ? str : StringVector::AddString(varchar_vector, str);
-	}
-	return LogicalType::ENUM(name, varchar_vector, members.size()).WithAlias(name);
+	return LogicalType::ENUM(members).WithAlias(name);
 }
 
 static unique_ptr<FunctionData> PropagateTypesInternal(ClientContext &context, BoundSimpleFunction &bound_function,
@@ -90,7 +82,7 @@ static unique_ptr<FunctionData> PropagateTypesInternal(ClientContext &context, B
 					found_crs = true;
 					crs = GeoType::GetCRS(type);
 				} else {
-					auto &type_crs = GeoType::GetCRS(type);
+					const auto type_crs = GeoType::GetCRS(type);
 					if (!crs.Equals(type_crs)) {
 						throw BinderException(
 						    arg->GetQueryLocation(),
@@ -171,4 +163,4 @@ void GeoTypes::Register(ExtensionLoader &loader) {
 	loader.RegisterType("BOX_2DF", GeoTypes::BOX_2DF());
 }
 
-} // namespace duckdb
+} // namespace spatial

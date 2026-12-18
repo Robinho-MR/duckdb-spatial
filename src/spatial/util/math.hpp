@@ -2,10 +2,9 @@
 
 #include <limits>
 #include <cmath>
-#include "duckdb/common/string.hpp"
-#include "duckdb/common/vector.hpp"
+#include "spatial/compat/compat_function.hpp"
 
-namespace duckdb {
+namespace spatial {
 
 struct MathUtil {
 
@@ -47,4 +46,4 @@ struct MathUtil {
 	}
 };
 
-} // namespace duckdb
+} // namespace spatial

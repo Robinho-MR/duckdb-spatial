@@ -1,10 +1,10 @@
 #pragma once
-#include "duckdb/main/extension/extension_loader.hpp"
+#include "spatial/compat/compat_function.hpp"
 
-namespace duckdb {
+namespace spatial {
 
 class ExtensionLoader;
 
 void RegisterGDALModule(ExtensionLoader &loader);
 void RegisterExtraFunction(ExtensionLoader &loader);
-} // namespace duckdb
+} // namespace spatial

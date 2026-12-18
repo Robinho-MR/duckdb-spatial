@@ -7,28 +7,13 @@
 #include "spatial/util/function_builder.hpp"
 #include "spatial/util/math.hpp"
 
-#include "duckdb/catalog/catalog.hpp"
-#include "duckdb/catalog/catalog_entry/function_entry.hpp"
-#include "duckdb/common/printer.hpp"
-#include "duckdb/common/random_engine.hpp"
-#include "duckdb/common/stl_allocator.hpp"
-#include "duckdb/common/types/geometry.hpp"
-#include "duckdb/common/vector/flat_vector.hpp"
-#include "duckdb/function/window/window_boundaries_state.hpp"
-#include "duckdb/function/window/window_collection.hpp"
-#include "duckdb/function/window/window_executor.hpp"
-#include "duckdb/function/window/window_shared_expressions.hpp"
-#include "duckdb/function/window_function.hpp"
-#include "duckdb/main/extension/extension_loader.hpp"
-#include "duckdb/parser/parsed_data/create_window_function_info.hpp"
-#include "duckdb/planner/expression/bound_window_expression.hpp"
-#include "duckdb/storage/arena_allocator.hpp"
+#include "spatial/compat/compat_function.hpp"
 
 #include <chrono>
 #include <cmath>
 #include <thread>
 
-namespace duckdb {
+namespace spatial {
 
 namespace {
 
@@ -1625,4 +1610,4 @@ void RegisterSpatialWindowFunctions(ExtensionLoader &loader) {
 	ST_ClusterKMeans::Register(loader);
 }
 
-} // namespace duckdb
+} // namespace spatial

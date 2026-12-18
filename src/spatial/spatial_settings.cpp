@@ -1,11 +1,8 @@
 #include "spatial/spatial_settings.hpp"
 
-#include "duckdb/main/database.hpp"
-#include "duckdb/main/extension/extension_loader.hpp"
-#include "duckdb/main/client_context.hpp"
-#include "duckdb/logging/logger.hpp"
+#include "spatial/compat/compat_function.hpp"
 
-namespace duckdb {
+namespace spatial {
 
 static constexpr auto GEOMETRY_ALWAYS_XY = "geometry_always_xy";
 static constexpr auto RTREE_INDEX_SCAN_RATIO = "rtree_index_scan_ratio";
@@ -45,8 +42,9 @@ bool SpatialSettings::AlwaysXYOrThrow(ClientContext &context, const string &mess
 	    "(recommended)\n"
 	    " * 'SET geometry_always_xy = false' to keep the pre-v2.0 behavior";
 
-	auto &logger = Logger::Get(context);
-	logger.WriteLog("Spatial", LogLevel::LOG_WARNING, full_message);
+	if (context.HasContext()) {
+		context.Get().Log(cxx::LogLevel::LOG_WARNING, full_message, "Spatial");
+	}
 
 	throw InvalidConfigurationException(full_message);
 }
@@ -67,26 +65,33 @@ idx_t SpatialSettings::RTreeIndexScanMinRows(ClientContext &context) {
 	return RTREE_INDEX_SCAN_MIN_ROWS_DEFAULT;
 }
 
-void SpatialSettings::Register(ExtensionLoader &loader) {
-
-	auto &db = loader.GetDatabaseInstance();
-
-	db.config.AddExtensionOption(GEOMETRY_ALWAYS_XY,
-	                             "ignore the defined axis order of coordinate reference systems and always treat them "
-	                             "as (easting, northing) instead of e.g. (latitude, longitude)",
-	                             LogicalType::BOOLEAN, Value(LogicalTypeId::BOOLEAN));
-
-	db.config.AddExtensionOption(
-	    RTREE_INDEX_SCAN_RATIO,
-	    "the maximum estimated fraction of a table's rows that a bounding-box filter may match for an R-tree index "
-	    "scan to be used instead of a full table scan",
-	    LogicalType::DOUBLE, Value::DOUBLE(RTREE_INDEX_SCAN_RATIO_DEFAULT));
-
-	db.config.AddExtensionOption(
-	    RTREE_INDEX_SCAN_MIN_ROWS,
-	    "always allow an R-tree index scan when the estimated number of matching rows is at or below this count, "
-	    "regardless of rtree_index_scan_ratio",
-	    LogicalType::UBIGINT, Value::UBIGINT(RTREE_INDEX_SCAN_MIN_ROWS_DEFAULT));
+static void AddOption(ExtensionLoader &loader, const char *name, const char *description, const LogicalType &type,
+                      const Value &default_value) {
+	auto &factory = loader.GetFactory();
+	auto option = cxx::CustomOption::Create(factory);
+	option.SetName(name);
+	option.SetDescription(description);
+	option.SetType(type.ToCxx(factory));
+	option.SetDefaultValue(default_value.ToCxx(factory));
+	loader.GetExtension().Register(option);
 }
 
-} // namespace duckdb
+void SpatialSettings::Register(ExtensionLoader &loader) {
+	// No default: unset means "not decided yet" (see AlwaysXYOrThrow)
+	AddOption(loader, GEOMETRY_ALWAYS_XY,
+	          "ignore the defined axis order of coordinate reference systems and always treat them "
+	          "as (easting, northing) instead of e.g. (latitude, longitude)",
+	          LogicalType::BOOLEAN, Value(LogicalType(LogicalTypeId::BOOLEAN)));
+
+	AddOption(loader, RTREE_INDEX_SCAN_RATIO,
+	          "the maximum estimated fraction of a table's rows that a bounding-box filter may match for an R-tree "
+	          "index scan to be used instead of a full table scan",
+	          LogicalType::DOUBLE, Value::DOUBLE(RTREE_INDEX_SCAN_RATIO_DEFAULT));
+
+	AddOption(loader, RTREE_INDEX_SCAN_MIN_ROWS,
+	          "always allow an R-tree index scan when the estimated number of matching rows is at or below this "
+	          "count, regardless of rtree_index_scan_ratio",
+	          LogicalType::UBIGINT, Value::UBIGINT(RTREE_INDEX_SCAN_MIN_ROWS_DEFAULT));
+}
+
+} // namespace spatial

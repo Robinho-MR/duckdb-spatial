@@ -44,7 +44,13 @@ include_directories(src/third_party/protozero/include)
 include_directories(src/third_party/shapelib)
 add_subdirectory(src/third_party/shapelib)
 
-add_library(${EXTENSION_NAME} STATIC ${EXTENSION_SOURCES})
+# Spatial is written against DuckDB's stable C++ API only (tools/cpp/duckdb_cpp.hpp): it includes nothing of the
+# engine. It is built twice from the same sources: spatial_extension, a static archive linked into the DuckDB binaries,
+# and spatial_loadable_extension (spatial.duckdb_extension), which routes every engine call through the extension
+# vtable.
+include_directories(${DUCKDB_MODULE_BASE_DIR}/tools/cpp)
+build_static_extension_capi_unstable(${TARGET_NAME} "" ${EXTENSION_SOURCES})
+target_link_libraries(${EXTENSION_NAME} duckdb_cpp_api)
 
 # annoyingly for expat on windows
 set(CMAKE_FIND_LIBRARY_SUFFIXES ${CMAKE_FIND_LIBRARY_SUFFIXES} MD.lib)
@@ -97,8 +103,19 @@ endif()
 target_link_libraries(${EXTENSION_NAME} ${EXTENSION_DEPENDENCIES})
 
 # Build extensions
-set(PARAMETERS "-warnings")
-build_loadable_extension(${TARGET_NAME} ${PARAMETERS} ${EXTENSION_SOURCES})
+if(EMSCRIPTEN OR WASM_LOADABLE_EXTENSIONS)
+  # The wasm side module is linked from the loadable target's own objects, so it
+  # compiles the C++ API itself instead of linking its archive
+  build_loadable_extension_capi_unstable(
+    ${TARGET_NAME} "" ${EXTENSION_SOURCES}
+    ${DUCKDB_MODULE_BASE_DIR}/tools/cpp/duckdb_cpp.cpp)
+else()
+  build_loadable_extension_capi_unstable(${TARGET_NAME} "" ${EXTENSION_SOURCES})
+  target_link_libraries(${TARGET_NAME}_loadable_extension
+                        duckdb_cpp_api_loadable)
+endif()
+target_compile_definitions(${TARGET_NAME}_loadable_extension
+                           PRIVATE DUCKDB_CPP_API_LOADABLE)
 
 target_link_libraries(${TARGET_NAME}_loadable_extension
                       ${EXTENSION_DEPENDENCIES})

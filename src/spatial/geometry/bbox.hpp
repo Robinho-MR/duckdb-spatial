@@ -1,9 +1,9 @@
 #pragma once
 
 #include "spatial/geometry/vertex.hpp"
-#include "duckdb/common/limits.hpp"
+#include "spatial/compat/compat_function.hpp"
 
-namespace duckdb {
+namespace spatial {
 
 template <class V>
 struct Box {
@@ -91,4 +91,4 @@ struct Box {
 template <class T>
 using Box2D = Box<PointXY<T>>;
 
-} // namespace duckdb
+} // namespace spatial

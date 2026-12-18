@@ -5,7 +5,7 @@
 #include "spatial/spatial_types.hpp"
 #include "spatial/util/function_builder.hpp"
 
-namespace duckdb {
+namespace spatial {
 
 namespace {
 
@@ -165,4 +165,4 @@ void RegisterSpatialAggregateFunctions(ExtensionLoader &loader) {
 	});
 }
 
-} // namespace duckdb
+} // namespace spatial

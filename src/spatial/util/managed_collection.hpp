@@ -1,6 +1,6 @@
 #pragma once
 
-namespace duckdb {
+namespace spatial {
 
 // A ManagedCollection is a buffer-managed collection, capable of storing larger-than memory collections of elements.
 // by splitting them over multiple blocks allocated from the BufferManager.
@@ -222,4 +222,4 @@ T ManagedCollection<T>::Fetch(idx_t idx) {
 	return Load<T>(ptr);
 }
 
-} // namespace duckdb
+} // namespace spatial

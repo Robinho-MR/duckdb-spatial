@@ -7,7 +7,7 @@ struct GEOSGeom_t;
 struct GEOSContextHandle_HS;
 typedef struct GEOSContextHandle_HS *GEOSContextHandle_t;
 
-namespace duckdb {
+namespace spatial {
 
 class ArenaAllocator;
 
@@ -18,4 +18,4 @@ struct GeosSerde {
 	                               size_t buffer_size);
 };
 
-} // namespace duckdb
+} // namespace spatial

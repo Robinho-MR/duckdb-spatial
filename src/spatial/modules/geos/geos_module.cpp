@@ -5,16 +5,11 @@
 #include "spatial/util/function_builder.hpp"
 #include "spatial/util/geometry_predicate_stats.hpp"
 
-#include "duckdb/common/vector_operations/variadic_executor.hpp"
-#include "duckdb/common/vector_operations/generic_executor.hpp"
-#include "duckdb/planner/expression/bound_constant_expression.hpp"
-#include "duckdb/planner/expression/bound_function_expression.hpp"
-#include "duckdb/execution/expression_executor.hpp"
-#include "duckdb/function/aggregate_function.hpp"
+#include "spatial/compat/compat_function.hpp"
 #include "spatial/geometry/geometry_serialization.hpp"
 #include "spatial/geometry/sgl.hpp"
 
-namespace duckdb {
+namespace spatial {
 
 //------------------------------------------------------------------------------
 // Local State
@@ -242,7 +237,7 @@ struct ST_AsGrid {
 	//! Fills the grid cells for the given geometry and specified origin, cell size, and touch criteria.
 	static void FillGridOfCells(GEOSContextHandle_t ctx, const GeosGeometry &geom, idx_t sub_geom, double x_origin,
 	                            double y_origin, double x_size, double y_size, bool all_touch,
-	                            duckdb::vector<Value> &cells) {
+	                            spatial::vector<Value> &cells) {
 		double x_min, y_min, x_max, y_max;
 		geom.get_extent(x_min, y_min, x_max, y_max);
 
@@ -352,7 +347,7 @@ struct ST_AsGrid {
 
 			// Fill the grid of cells for each sub-geometry of the input geometry.
 
-			duckdb::vector<Value> cells;
+			spatial::vector<Value> cells;
 
 			for (idx_t geom_idx = 0; geom_idx < num_geometries; geom_idx++) {
 				const auto sub_geom = geom.get_geometry_n(geom_idx);
@@ -399,7 +394,7 @@ struct ST_AsGrid {
 
 			// Fill the grid of cells for each sub-geometry of the input geometry.
 
-			duckdb::vector<Value> cells;
+			spatial::vector<Value> cells;
 
 			for (idx_t geom_idx = 0; geom_idx < num_geometries; geom_idx++) {
 				const auto sub_geom = geom.get_geometry_n(geom_idx);
@@ -3917,4 +3912,4 @@ void RegisterGEOSModule(ExtensionLoader &loader) {
 	ST_CoverageSimplify_Agg::Register(loader);
 }
 
-} // namespace duckdb
+} // namespace spatial

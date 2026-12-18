@@ -4,13 +4,9 @@
 #include "spatial/util/math.hpp"
 #include "spatial/geometry/sgl.hpp"
 
-#include "duckdb/common/exception.hpp"
-#include "duckdb/common/types/geometry.hpp"
-#include "duckdb/common/types/string_type.hpp"
-#include "duckdb/common/types/value.hpp"
-#include "duckdb/storage/arena_allocator.hpp"
+#include "spatial/compat/compat_function.hpp"
 
-namespace duckdb {
+namespace spatial {
 
 size_t Serde::GetRequiredSize(const sgl::geometry &geom) {
 
@@ -314,4 +310,4 @@ bool Serde::TryGetBounds(const Value &value, Box2D<float> &bbox) {
 	return TryGetBounds(string_t(blob.data(), static_cast<uint32_t>(blob.size())), bbox) != 0;
 }
 
-} // namespace duckdb
+} // namespace spatial

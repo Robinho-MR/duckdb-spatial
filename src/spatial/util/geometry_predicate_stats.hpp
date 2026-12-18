@@ -1,13 +1,8 @@
 #pragma once
 
-#include "duckdb/common/types/geometry.hpp"
-#include "duckdb/function/scalar_function.hpp"
-#include "duckdb/planner/expression.hpp"
-#include "duckdb/planner/expression/bound_function_expression.hpp"
-#include "duckdb/storage/statistics/base_statistics.hpp"
-#include "duckdb/storage/statistics/geometry_stats.hpp"
+#include "spatial/compat/compat_function.hpp"
 
-namespace duckdb {
+namespace spatial {
 
 //------------------------------------------------------------------------------
 // Geometry predicate statistics pruning
@@ -44,8 +39,8 @@ struct GeometryPredicateOperands {
 	//! Which of the first two arguments is the column operand.
 	idx_t column_idx;
 	//! The column operand's statistics (the per-argument statistics look through any CRS-only cast).
-	optional_ptr<const BaseStatistics> column_stats;
-	//! The constant operand's bounding box, from its derived statistics.
+	optional_ptr<const ArgumentStatistics> column_stats;
+	//! The constant operand's bounding box, computed from its WKB.
 	GeometryExtent const_extent;
 };
 
@@ -58,28 +53,33 @@ inline bool GeometryExtentIsEmpty(const GeometryExtent &extent) {
 
 //! Identify the operands of a binary geometry predicate:
 //! - exactly one of the first two arguments must be a (folded) constant
-//! - statistics must be available for both.
+//! - statistics must be available for the column operand.
 //! Returns false if the operands don't match that shape (e.g. a spatial join, or both operands constant).
 inline bool TryGetGeometryPredicateOperands(const FunctionStatisticsPruneInput &input,
                                             GeometryPredicateOperands &operands) {
-	auto &children = input.function.GetChildren();
-	if (children.size() < 2) {
+	if (input.GetArgCount() < 2) {
 		return false;
 	}
-	// Constants are folded by the time we get here, so the constant operand is a plain BoundConstantExpression.
-	const bool lhs_const = children[0]->GetExpressionType() == ExpressionType::VALUE_CONSTANT;
-	const bool rhs_const = children[1]->GetExpressionType() == ExpressionType::VALUE_CONSTANT;
+	const bool lhs_const = input.ArgConstant(0).has_value();
+	const bool rhs_const = input.ArgConstant(1).has_value();
 	if (lhs_const == rhs_const) {
 		// Need exactly one constant operand and one column operand.
 		return false;
 	}
 	operands.column_idx = lhs_const ? 1 : 0;
-	operands.column_stats = input.ChildStats(operands.column_idx);
-	const auto constant_stats = input.ChildStats(1 - operands.column_idx);
-	if (!operands.column_stats || !constant_stats || constant_stats->GetStatsType() != StatisticsType::GEOMETRY_STATS) {
+	const auto &column_stats = input.ArgStats(operands.column_idx);
+	const auto &constant = *input.ArgConstant(1 - operands.column_idx);
+	if (!column_stats || constant.IsNull() || constant.type().id() != LogicalTypeId::GEOMETRY) {
 		return false;
 	}
-	operands.const_extent = GeometryStats::GetExtent(*constant_stats);
+	operands.column_stats = &*column_stats;
+	operands.const_extent = GeometryExtent::Empty();
+	try {
+		const auto &wkb = StringValue::Get(constant);
+		Geometry::GetExtent(string_t(wkb.data(), static_cast<uint32_t>(wkb.size())), operands.const_extent);
+	} catch (std::exception &) {
+		return false;
+	}
 	return true;
 }
 
@@ -105,15 +105,15 @@ inline GeometryZonemapCheck ResolveGeometryZonemapCheck(GeometryPredicateBBox bb
 //! The constant extent must not be empty (the caller handles that case, as it depends on the predicate).
 inline FilterPropagateResult ExecuteGeometryPredicatePrune(GeometryZonemapCheck check,
                                                            const GeometryExtent &const_extent,
-                                                           const BaseStatistics &stats) {
-	if (stats.GetStatsType() != StatisticsType::GEOMETRY_STATS) {
-		return FilterPropagateResult::NO_PRUNING_POSSIBLE;
-	}
-	if (!stats.CanHaveNoNull()) {
+                                                           const ArgumentStatistics &stats) {
+	if (!stats.can_have_valid) {
 		// Only NULL values are possible, and NULL never passes the filter.
 		return FilterPropagateResult::FILTER_ALWAYS_FALSE;
 	}
-	const auto &col_extent = GeometryStats::GetExtent(stats);
+	if (!stats.has_extent) {
+		return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+	}
+	const auto &col_extent = stats.extent;
 
 	// The containment check is only trustworthy when both bounding boxes are fully finite: an unknown or NaN-poisoned
 	// axis would make ContainsXY() fail and wrongly prune, so degrade to the intersection check.
@@ -149,4 +149,4 @@ FilterPropagateResult GeometryPredicatePruneCallback(const FunctionStatisticsPru
 	return ExecuteGeometryPredicatePrune(check, operands.const_extent, *operands.column_stats);
 }
 
-} // namespace duckdb
+} // namespace spatial

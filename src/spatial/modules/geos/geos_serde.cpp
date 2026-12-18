@@ -1,12 +1,9 @@
 #include "spatial/modules/geos/geos_serde.hpp"
 
-#include "duckdb/common/typedefs.hpp"
+#include "spatial/compat/compat_function.hpp"
 #include "geos_c.h"
-#include "duckdb/common/types/geometry.hpp"
 #include "sgl/sgl.hpp"
 
-#include "duckdb/common/assert.hpp"
-#include "duckdb/storage/arena_allocator.hpp"
 #include "spatial/util/binary_writer.hpp"
 #include "spatial/util/math.hpp"
 #include "spatial/util/binary_reader.hpp"
@@ -14,7 +11,7 @@
 namespace sgl {
 enum class geometry_type : uint8_t;
 }
-namespace duckdb {
+namespace spatial {
 
 template <class T>
 static T StorageTypeFromGEOS(int type) {
@@ -344,4 +341,4 @@ GEOSGeom_t *GeosSerde::Deserialize(GEOSContextHandle_t ctx, ArenaAllocator &aren
 	return DeserializeInternal(reader, arena, ctx);
 }
 
-} // namespace duckdb
+} // namespace spatial

@@ -1,24 +1,8 @@
 #pragma once
 
-#include "duckdb/common/string.hpp"
-#include "duckdb/common/vector.hpp"
-#include "duckdb/common/helper.hpp"
+#include "spatial/compat/compat_function.hpp"
 
-namespace duckdb {
-
-class ExtensionLoader;
-struct LogicalType;
-struct FunctionData;
-class ScalarFunction;
-class AggregateFunction;
-class ClientContext;
-class Expression;
-class BindScalarFunctionInput;
-class BindAggregateFunctionInput;
-class ResolveScalarFunctionTypesInput;
-
-typedef unique_ptr<FunctionData> (*bind_scalar_function_t)(BindScalarFunctionInput &input);
-typedef unique_ptr<FunctionData> (*bind_aggregate_function_t)(BindAggregateFunctionInput &input);
+namespace spatial {
 
 struct GeoTypes {
 	static LogicalType POINT_2D();
@@ -47,4 +31,4 @@ struct GeoTypes {
 
 };
 
-} // namespace duckdb
+} // namespace spatial

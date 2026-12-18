@@ -1,9 +1,8 @@
 #pragma once
 
-#include "duckdb/common/string.hpp"
-#include "duckdb/common/typedefs.hpp"
+#include "spatial/compat/compat_function.hpp"
 
-namespace duckdb {
+namespace spatial {
 
 class ExtensionLoader;
 class ClientContext;
@@ -24,4 +23,4 @@ struct SpatialSettings {
 	static void Register(ExtensionLoader &loader);
 };
 
-} // namespace duckdb
+} // namespace spatial

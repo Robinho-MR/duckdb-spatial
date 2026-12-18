@@ -2,10 +2,7 @@
 
 #include "spatial/modules/mvt/mvt_module.hpp"
 
-#include "duckdb/common/types/hash.hpp"
-#include "duckdb/common/vector_operations/generic_executor.hpp"
-#include "duckdb/execution/expression_executor.hpp"
-#include "duckdb/function/aggregate_function.hpp"
+#include "spatial/compat/compat_function.hpp"
 #include "spatial/geometry/geometry_serialization.hpp"
 #include "spatial/geometry/sgl.hpp"
 #include "spatial/spatial_types.hpp"
@@ -15,7 +12,7 @@
 #include "protozero/basic_pbf_writer.hpp"
 #include "spatial/util/binary_reader.hpp"
 
-namespace duckdb {
+namespace spatial {
 
 namespace {
 
@@ -218,24 +215,24 @@ struct MVTValueEq {
 
 struct MVTValueHash {
 	size_t operator()(const MVTValue &val) const {
-		// Use duckdb::Hash
-		size_t h1 = duckdb::Hash(static_cast<uint32_t>(val.type));
+		// Use spatial::Hash
+		size_t h1 = spatial::Hash(static_cast<uint32_t>(val.type));
 		size_t h2 = 0;
 		switch (val.type) {
 		case MVTValueType::STRING:
-			h2 = duckdb::Hash(val.string_value, val.size);
+			h2 = spatial::Hash(val.string_value, val.size);
 			break;
 		case MVTValueType::FLOAT:
-			h2 = duckdb::Hash(val.float_value);
+			h2 = spatial::Hash(val.float_value);
 			break;
 		case MVTValueType::DOUBLE:
-			h2 = duckdb::Hash(val.double_value);
+			h2 = spatial::Hash(val.double_value);
 			break;
 		case MVTValueType::INT:
-			h2 = duckdb::Hash(val.int_value);
+			h2 = spatial::Hash(val.int_value);
 			break;
 		case MVTValueType::BOOL:
-			h2 = duckdb::Hash(val.bool_value);
+			h2 = spatial::Hash(val.bool_value);
 			break;
 		}
 		return h1 ^ (h2 << 1); // Combine the two hashes
@@ -984,9 +981,26 @@ struct ST_AsMVT {
 	//------------------------------------------------------------------------------------------------------------------
 	// Initialize
 	//------------------------------------------------------------------------------------------------------------------
+	//! The layer references memory of its own arena and of the arenas of the states combined into it, so a state owns
+	//! (shares) those arenas until it is destroyed
 	struct State {
 		MVTLayer layer;
+		vector<shared_ptr<ArenaAllocator>> arenas;
+
+		ArenaAllocator &Arena() {
+			if (arenas.empty()) {
+				arenas.push_back(make_shared_ptr<ArenaAllocator>());
+			}
+			return *arenas[0];
+		}
 	};
+
+	static void Destroy(Vector &state_vec, AggregateInputData &, idx_t count) {
+		const auto states = FlatVector::GetDataMutable<State *>(state_vec);
+		for (idx_t i = 0; i < count; i++) {
+			states[i]->~State();
+		}
+	}
 
 	static idx_t StateSize(AggregateStateInput &) {
 		return sizeof(State);
@@ -1033,7 +1047,8 @@ struct ST_AsMVT {
 
 		for (idx_t row_idx = 0; row_idx < count; row_idx++) {
 			const auto state_idx = state_format.sel->get_index(row_idx);
-			auto &layer = UnifiedVectorFormat::GetData<State *>(state_format)[state_idx]->layer;
+			auto &state = *UnifiedVectorFormat::GetData<State *>(state_format)[state_idx];
+			auto &layer = state.layer;
 
 			const auto geom_idx = geom_format.sel->get_index(row_idx);
 			if (!geom_format.validity.RowIsValid(geom_idx)) {
@@ -1100,7 +1115,7 @@ struct ST_AsMVT {
 				switch (prop_type.id()) {
 				case LogicalTypeId::VARCHAR: {
 					auto &prop_val = UnifiedVectorFormat::GetData<string_t>(prop_format)[prop_row_idx];
-					feature.AddProperty(prop_vec_idx, prop_val, aggr.allocator);
+					feature.AddProperty(prop_vec_idx, prop_val, state.Arena());
 				} break;
 				case LogicalTypeId::FLOAT: {
 					auto &prop_val = UnifiedVectorFormat::GetData<float>(prop_format)[prop_row_idx];
@@ -1127,7 +1142,7 @@ struct ST_AsMVT {
 				}
 			}
 
-			feature.Finalize(aggr.allocator, layer);
+			feature.Finalize(state.Arena(), layer);
 		}
 	}
 
@@ -1150,7 +1165,10 @@ struct ST_AsMVT {
 				target.layer.Absorb(source.layer);
 			} else {
 				// Append the feature data from source to target
-				target.layer.Combine(aggr.allocator, source.layer);
+				target.layer.Combine(target.Arena(), source.layer);
+				for (auto &arena : source.arenas) {
+					target.arenas.push_back(arena);
+				}
 			}
 		}
 	}
@@ -1241,7 +1259,7 @@ struct ST_AsMVT {
 			const auto optional_args = {LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::VARCHAR,
 			                            LogicalType::VARCHAR};
 			AggregateFunction agg({LogicalTypeId::ANY}, LogicalType::BLOB, StateSize, Initialize, Update, Combine,
-			                      Finalize, nullptr, Bind);
+			                      Finalize, nullptr, Bind, Destroy);
 
 			// Push the variants∂
 			func.SetFunction(agg);
@@ -1268,4 +1286,4 @@ void RegisterMapboxVectorTileModule(ExtensionLoader &loader) {
 	ST_AsMVT::Register(loader);
 }
 
-} // namespace duckdb
+} // namespace spatial

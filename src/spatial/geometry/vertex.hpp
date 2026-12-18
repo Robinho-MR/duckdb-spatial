@@ -1,10 +1,9 @@
 #pragma once
 
 #include <cmath>
-#include "duckdb/common/typedefs.hpp"
-#include "duckdb/common/assert.hpp"
+#include "spatial/compat/compat_function.hpp"
 
-namespace duckdb {
+namespace spatial {
 
 template <class T>
 struct PointXY {
@@ -147,4 +146,4 @@ public:
 	}
 };
 
-} // namespace duckdb
+} // namespace spatial

@@ -1,9 +1,9 @@
 #pragma once
 
-namespace duckdb {
+namespace spatial {
 
 class ExtensionLoader;
 
 void RegisterMapboxVectorTileModule(ExtensionLoader &loader);
 
-} // namespace duckdb
+} // namespace spatial

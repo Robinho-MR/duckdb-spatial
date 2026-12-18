@@ -10,16 +10,7 @@
 #include "spatial/util/math.hpp"
 
 // DuckDB
-#include "duckdb/common/constants.hpp"
-#include "duckdb/logging/logger.hpp"
-#include "duckdb/common/types/blob.hpp"
-#include "duckdb/common/vector_operations/generic_executor.hpp"
-#include "duckdb/execution/expression_executor.hpp"
-#include "duckdb/planner/expression/bound_function_expression.hpp"
-#include "duckdb/common/vector_operations/variadic_executor.hpp"
-#include "duckdb/planner/expression/bound_constant_expression.hpp"
-#include "duckdb/common/serializer/serializer.hpp"
-#include "duckdb/common/serializer/deserializer.hpp"
+#include "spatial/compat/compat_function.hpp"
 
 #include "spatial/util/distance_extract.hpp"
 #include "spatial/spatial_settings.hpp"
@@ -27,7 +18,7 @@
 // Extra
 #include "yyjson.h"
 
-namespace duckdb {
+namespace spatial {
 
 namespace {
 
@@ -223,6 +214,170 @@ struct ST_Affine {
 		    });
 	}
 
+	//------------------------------------------------------------------------------------------------------------------
+	// Shorthands: each computes the 12 ST_Affine arguments (a, b, c, d, e, f, g, h, i, xoff, yoff, zoff)
+	//------------------------------------------------------------------------------------------------------------------
+	using shorthand_matrix_t = void (*)(const double *in, double *out);
+
+	static void ShorthandScale3D(const double *in, double *out) {
+		const double m[12] = {in[0], 0, 0, 0, in[1], 0, 0, 0, in[2], 0, 0, 0};
+		std::copy(m, m + 12, out);
+	}
+	static void ShorthandScale2D(const double *in, double *out) {
+		const double m[12] = {in[0], 0, 0, 0, in[1], 0, 0, 0, 1, 0, 0, 0};
+		std::copy(m, m + 12, out);
+	}
+	static void ShorthandTranslate3D(const double *in, double *out) {
+		const double m[12] = {1, 0, in[0], 0, 1, in[1], 0, 0, 1, in[2], 0, 0};
+		std::copy(m, m + 12, out);
+	}
+	static void ShorthandTranslate2D(const double *in, double *out) {
+		const double m[12] = {1, 0, in[0], 0, 1, in[1], 0, 0, 1, 0, 0, 0};
+		std::copy(m, m + 12, out);
+	}
+	static void ShorthandTransScale(const double *in, double *out) {
+		// (dx, dy, xs, ys)
+		const double m[12] = {in[2], 0, 0, 0, in[3], 0, 0, 0, 1, in[0] * in[2], in[1] * in[3], 0};
+		std::copy(m, m + 12, out);
+	}
+	static void ShorthandRotateX(const double *in, double *out) {
+		const auto c = std::cos(in[0]);
+		const auto s = std::sin(in[0]);
+		const double m[12] = {1, 0, 0, 0, c, -s, 0, s, c, 0, 0, 0};
+		std::copy(m, m + 12, out);
+	}
+	static void ShorthandRotateY(const double *in, double *out) {
+		const auto c = std::cos(in[0]);
+		const auto s = std::sin(in[0]);
+		const double m[12] = {c, 0, s, 0, 1, 0, -s, 0, c, 0, 0, 0};
+		std::copy(m, m + 12, out);
+	}
+	static void ShorthandRotateZ(const double *in, double *out) {
+		const auto c = std::cos(in[0]);
+		const auto s = std::sin(in[0]);
+		const double m[12] = {c, -s, 0, s, c, 0, 0, 0, 1, 0, 0, 0};
+		std::copy(m, m + 12, out);
+	}
+
+	template <shorthand_matrix_t MAKE>
+	static void ExecuteShorthand(DataChunk &args, ExpressionState &state, Vector &result) {
+		auto &lstate = LocalState::ResetAndGet(state);
+		auto &alloc = lstate.GetAllocator();
+
+		const auto row_count = args.size();
+		const auto param_count = args.ColumnCount() - 1;
+
+		UnifiedVectorFormat geom_format;
+		args.data[0].ToUnifiedFormat(geom_format);
+
+		vector<UnifiedVectorFormat> param_formats(param_count);
+		for (idx_t i = 0; i < param_count; i++) {
+			args.data[i + 1].ToUnifiedFormat(param_formats[i]);
+		}
+
+		double params[12];
+		double elems[12];
+		for (idx_t out_idx = 0; out_idx < row_count; out_idx++) {
+			lstate.GetArena().Reset();
+
+			const auto geom_idx = geom_format.sel->get_index(out_idx);
+			bool all_valid = geom_format.validity.RowIsValid(geom_idx);
+			for (idx_t j = 0; j < param_count && all_valid; j++) {
+				const auto idx = param_formats[j].sel->get_index(out_idx);
+				all_valid = param_formats[j].validity.RowIsValid(idx);
+				params[j] = UnifiedVectorFormat::GetData<double>(param_formats[j])[idx];
+			}
+			if (!all_valid) {
+				FlatVector::SetNull(result, out_idx, true);
+				continue;
+			}
+			MAKE(params, elems);
+
+			// The same layout as ST_Affine's 3D variant
+			auto matrix = sgl::affine_matrix::identity();
+			matrix.v[0] = elems[0];
+			matrix.v[1] = elems[1];
+			matrix.v[2] = elems[2];
+			matrix.v[3] = elems[9];
+			matrix.v[4] = elems[3];
+			matrix.v[5] = elems[4];
+			matrix.v[6] = elems[5];
+			matrix.v[7] = elems[10];
+			matrix.v[8] = elems[6];
+			matrix.v[9] = elems[7];
+			matrix.v[10] = elems[8];
+			matrix.v[11] = elems[11];
+
+			auto geom_blob = UnifiedVectorFormat::GetData<string_t>(geom_format)[geom_idx];
+			sgl::geometry geom;
+			lstate.Deserialize(geom_blob, geom);
+			sgl::ops::affine_transform(alloc, geom, matrix);
+			FlatVector::GetDataMutable<string_t>(result)[out_idx] = lstate.Serialize(result, geom);
+		}
+
+		if (row_count == 1) {
+			result.SetVectorType(VectorType::CONSTANT_VECTOR);
+		}
+	}
+
+	struct ShorthandVariant {
+		vector<const char *> params;
+		shorthand_matrix_t make;
+		const char *description;
+		const char *example;
+	};
+
+	static void RegisterShorthand(ExtensionLoader &loader, const char *name, const vector<ShorthandVariant> &variants) {
+		FunctionBuilder::RegisterScalar(loader, name, [&](ScalarFunctionBuilder &func) {
+			for (auto &def : variants) {
+				func.AddVariant([&](ScalarFunctionVariantBuilder &variant) {
+					variant.AddParameter("geom", LogicalType::GEOMETRY());
+					for (auto &param : def.params) {
+						variant.AddParameter(param, LogicalType::DOUBLE);
+					}
+					variant.SetReturnType(LogicalType::GEOMETRY());
+					variant.SetResolveTypes(GeoTypes::PropagateCRS);
+					variant.SetInit(LocalState::Init);
+					variant.SetFunction(ShorthandExecute(def.make));
+					variant.SetDescription(def.description);
+					if (def.example) {
+						variant.SetExample(def.example);
+					}
+				});
+			}
+			func.SetTag("ext", "spatial");
+			func.SetTag("category", "property");
+		});
+	}
+
+	static scalar_function_t ShorthandExecute(shorthand_matrix_t make) {
+		if (make == ShorthandScale3D) {
+			return ExecuteShorthand<ShorthandScale3D>;
+		}
+		if (make == ShorthandScale2D) {
+			return ExecuteShorthand<ShorthandScale2D>;
+		}
+		if (make == ShorthandTranslate3D) {
+			return ExecuteShorthand<ShorthandTranslate3D>;
+		}
+		if (make == ShorthandTranslate2D) {
+			return ExecuteShorthand<ShorthandTranslate2D>;
+		}
+		if (make == ShorthandTransScale) {
+			return ExecuteShorthand<ShorthandTransScale>;
+		}
+		if (make == ShorthandRotateX) {
+			return ExecuteShorthand<ShorthandRotateX>;
+		}
+		if (make == ShorthandRotateY) {
+			return ExecuteShorthand<ShorthandRotateY>;
+		}
+		if (make == ShorthandRotateZ) {
+			return ExecuteShorthand<ShorthandRotateZ>;
+		}
+		throw InternalException("Unknown ST_Affine shorthand");
+	}
+
 	static void Register(ExtensionLoader &loader) {
 		FunctionBuilder::RegisterScalar(loader, "ST_Affine", [](ScalarFunctionBuilder &func) {
 			// GEOMETRY (3D)
@@ -307,12 +462,12 @@ struct ST_Affine {
 			func.SetTag("category", "property");
 		});
 
-		// Add helper macros
-		FunctionBuilder::RegisterMacro(loader, "ST_Scale", [](MacroFunctionBuilder &builder) {
-			builder.AddDefinition(
-			    {"geom", "xs", "ys", "zs"}, "ST_Affine(geom, xs, 0, 0, 0, ys, 0, 0, 0, zs, 0, 0, 0)",
-			    "Scales a geometry in X, Y and Z direction. This is a shorthand macro for calling ST_Affine.",
-			    R"(
+		// The shorthands of ST_Affine. Each overload passes the same 12 matrix arguments to the affine kernel as the
+		// SQL macro it replaces did (the stable API registers one macro per name, so overloaded shorthands are scalar
+		// overload sets).
+		RegisterShorthand(loader, "ST_Scale", {
+		    {{"xs", "ys", "zs"}, ShorthandScale3D,
+		     "Scales a geometry in X, Y and Z direction. This is a shorthand macro for calling ST_Affine.", R"(
 					-- Scale a point by factor 2 in X and 3 in Y
 					SELECT ST_Scale(ST_Point(1, 1), 2, 3);
 					----
@@ -325,17 +480,13 @@ struct ST_Affine {
 					);
 					----
 					POINT Z (2 4 6)
-				)");
-			builder.AddDefinition(
-			    {"geom", "xs", "ys"}, "ST_Affine(geom, xs, 0, 0, 0, ys, 0, 0, 0, 1, 0, 0, 0)",
-			    "Scales a geometry in X and Y direction. This is a shorthand macro for calling ST_Affine.");
+				)"},
+		    {{"xs", "ys"}, ShorthandScale2D,
+		     "Scales a geometry in X and Y direction. This is a shorthand macro for calling ST_Affine.", nullptr},
 		});
-
-		FunctionBuilder::RegisterMacro(loader, "ST_Translate", [](MacroFunctionBuilder &builder) {
-			builder.AddDefinition(
-			    {"geom", "dx", "dy", "dz"}, "ST_Affine(geom, 1, 0, dx, 0, 1, dy, 0, 0, 1, dz, 0, 0)",
-			    "Translates a geometry in X, Y and Z direction. This is a shorthand macro for calling ST_Affine.",
-			    R"(
+		RegisterShorthand(loader, "ST_Translate", {
+		    {{"dx", "dy", "dz"}, ShorthandTranslate3D,
+		     "Translates a geometry in X, Y and Z direction. This is a shorthand macro for calling ST_Affine.", R"(
 					-- Translate a point by (2, 3)
 					SELECT ST_Translate(ST_Point(1, 1), 2, 3);
 					----
@@ -348,67 +499,51 @@ struct ST_Affine {
 					);
 					----
 					LINESTRING (5 -2, 6 -1)
-				)");
-			builder.AddDefinition(
-			    {"geom", "dx", "dy"}, "ST_Affine(geom, 1, 0, dx, 0, 1, dy, 0, 0, 1, 0, 0, 0)",
-			    "Translates a geometry in X and Y direction. This is a shorthand macro for calling ST_Affine.");
+				)"},
+		    {{"dx", "dy"}, ShorthandTranslate2D,
+		     "Translates a geometry in X and Y direction. This is a shorthand macro for calling ST_Affine.", nullptr},
 		});
-
-		FunctionBuilder::RegisterMacro(loader, "ST_TransScale", [](MacroFunctionBuilder &builder) {
-			builder.AddDefinition({"geom", "dx", "dy", "xs", "ys"},
-			                      "ST_Affine(geom, xs, 0, 0, 0, ys, 0, 0, 0, 1, dx * xs, dy * ys, 0)",
-			                      "Translates and then scales a geometry in X and Y direction. This is a shorthand "
-			                      "macro for calling ST_Affine.",
-			                      R"(
+		RegisterShorthand(loader, "ST_TransScale", {
+		    {{"dx", "dy", "xs", "ys"}, ShorthandTransScale,
+		     "Translates and then scales a geometry in X and Y direction. This is a shorthand macro for calling "
+		     "ST_Affine.",
+		     R"(
                                       -- Translate by (1, 2) then scale by (2, 3)
                                       SELECT ST_TransScale(ST_Point(1, 1), 1, 2, 2, 3);
                                       ----
                                       POINT (4 9)
-                                  )");
+                                  )"},
 		});
-
-		FunctionBuilder::RegisterMacro(loader, "ST_RotateX", [](MacroFunctionBuilder &builder) {
-			builder.AddDefinition(
-			    {"geom", "radians"},
-			    "ST_Affine(geom, 1, 0, 0, 0, COS(radians), -SIN(radians), 0, SIN(radians), COS(radians), 0, 0, 0)",
-			    "Rotates a geometry around the X axis. This is a shorthand macro for calling ST_Affine.",
-			    R"(
+		RegisterShorthand(loader, "ST_RotateX", {
+		    {{"radians"}, ShorthandRotateX,
+		     "Rotates a geometry around the X axis. This is a shorthand macro for calling ST_Affine.", R"(
 					-- Rotate a 3D point 90 degrees (π/2 radians) around the X-axis
 					SELECT ST_RotateX(ST_GeomFromText('POINT Z(0 1 0)'), pi()/2);
 					----
 					POINT Z (0 0 1)
-				)");
+				)"},
 		});
-
-		FunctionBuilder::RegisterMacro(loader, "ST_RotateY", [](MacroFunctionBuilder &builder) {
-			builder.AddDefinition(
-			    {"geom", "radians"},
-			    "ST_Affine(geom, COS(radians), 0, SIN(radians), 0, 1, 0, -SIN(radians), 0, COS(radians), 0, 0, 0)",
-			    "Rotates a geometry around the Y axis. This is a shorthand macro for calling ST_Affine.",
-			    R"(
+		RegisterShorthand(loader, "ST_RotateY", {
+		    {{"radians"}, ShorthandRotateY,
+		     "Rotates a geometry around the Y axis. This is a shorthand macro for calling ST_Affine.", R"(
 					-- Rotate a 3D point 90 degrees (π/2 radians) around the Y-axis
 					SELECT ST_RotateY(ST_GeomFromText('POINT Z(1 0 0)'), pi()/2);
 					----
 					POINT Z (0 0 -1)
-				)");
+				)"},
 		});
-
-		FunctionBuilder::RegisterMacro(loader, "ST_RotateZ", [](MacroFunctionBuilder &builder) {
-			builder.AddDefinition(
-			    {"geom", "radians"},
-			    "ST_Affine(geom, COS(radians), -SIN(radians), 0, SIN(radians), COS(radians), 0, 0, 0, 1, 0, 0, 0)",
-			    "Rotates a geometry around the Z axis. This is a shorthand macro for calling ST_Affine.",
-			    R"(
+		RegisterShorthand(loader, "ST_RotateZ", {
+		    {{"radians"}, ShorthandRotateZ,
+		     "Rotates a geometry around the Z axis. This is a shorthand macro for calling ST_Affine.", R"(
 					-- Rotate a point 90 degrees (π/2 radians) around the Z-axis
 					SELECT ST_RotateZ(ST_Point(1, 0), pi()/2);
 					----
 					POINT (0 1)
-				)");
+				)"},
 		});
-
 		// Alias for ST_RotateZ
-		FunctionBuilder::RegisterMacro(loader, "ST_Rotate", [](MacroFunctionBuilder &builder) {
-			builder.AddDefinition({"geom", "radians"}, "ST_RotateZ(geom, radians)", "Alias of ST_RotateZ");
+		RegisterShorthand(loader, "ST_Rotate", {
+		    {{"radians"}, ShorthandRotateZ, "Alias of ST_RotateZ", nullptr},
 		});
 	}
 };
@@ -9594,4 +9729,4 @@ void RegisterSpatialScalarFunctions(ExtensionLoader &loader) {
 	ST_MMin::Register(loader);
 }
 
-} // namespace duckdb
+} // namespace spatial

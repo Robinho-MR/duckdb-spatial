@@ -1,9 +1,8 @@
 #pragma once
 
-#include "duckdb/common/typedefs.hpp"
-#include "duckdb/common/types/string_type.hpp"
+#include "spatial/compat/compat_function.hpp"
 
-namespace duckdb {
+namespace spatial {
 
 // TODO: Split this into a read and write cursor. Get rid of bounds checks in release mode
 class Cursor {
@@ -122,4 +121,4 @@ public:
 	}
 };
 
-} // namespace duckdb
+} // namespace spatial
