@@ -17,9 +17,9 @@ CREATE INDEX my_idx ON t1 USING RTREE (geom);
 
 # Check that we get the index scan plan
 query II
-EXPLAIN SELECT * FROM t1 WHERE st_within(geom, 'POINT (1 2)'::GEOMETRY);
+EXPLAIN ANALYZE SELECT * FROM t1 WHERE st_within(geom, 'POINT (1 2)'::GEOMETRY);
 ----
-physical_plan	<REGEX>:.*RTREE_INDEX_SCAN.*
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
 
 statement ok
-EXPLAIN SELECT * FROM t1 WHERE st_within(geom, 'POINT (1 2)'::GEOMETRY);
+EXPLAIN ANALYZE SELECT * FROM t1 WHERE st_within(geom, 'POINT (1 2)'::GEOMETRY);

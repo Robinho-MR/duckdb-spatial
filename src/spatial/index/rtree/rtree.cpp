@@ -1,7 +1,43 @@
 #include "spatial/index/rtree/rtree.hpp"
-#include "duckdb/common/printer.hpp"
 
-namespace duckdb {
+#include <cmath>
+#include <cstring>
+
+namespace spatial {
+
+//------------------------------------------------------------------------------
+// Node Pool
+//------------------------------------------------------------------------------
+RTreeNodePool::RTreeNodePool(idx_t node_byte_size)
+    : node_words((node_byte_size + sizeof(uint64_t) - 1) / sizeof(uint64_t)) {
+}
+
+idx_t RTreeNodePool::New() {
+	idx_t id;
+	if (!free_ids.empty()) {
+		id = free_ids.back();
+		free_ids.pop_back();
+	} else {
+		nodes.emplace_back();
+		id = nodes.size();
+	}
+	nodes[id - 1].reset(new uint64_t[node_words]());
+	live_count++;
+	return id;
+}
+
+void RTreeNodePool::Free(idx_t id) {
+	D_ASSERT(id != 0 && id <= nodes.size() && nodes[id - 1]);
+	nodes[id - 1].reset();
+	free_ids.push_back(id);
+	live_count--;
+}
+
+void RTreeNodePool::Reset() {
+	nodes.clear();
+	free_ids.clear();
+	live_count = 0;
+}
 
 struct InsertResult {
 	// Whether or not the node was split
@@ -25,35 +61,19 @@ struct DeleteResult {
 	}
 };
 
-RTreePointer RTree::MakePage(RTreeNodeType type) const {
+RTreePointer RTree::MakePage(RTreeNodeType type) {
 	D_ASSERT(type == RTreeNodeType::BRANCH_PAGE || type == RTreeNodeType::LEAF_PAGE);
 	RTreePointer pointer;
-	auto &alloc = type == RTreeNodeType::LEAF_PAGE ? *leaf_allocator : *node_allocator;
-	pointer = alloc.New();
+	pointer.Set(pool.New());
 	pointer.SetMetadata(static_cast<uint8_t>(type));
-
-	// zero-initialize the node count
-	auto &node = RefMutable(pointer);
-	node.Clear();
-
 	return pointer;
 }
 
-RTreePointer RTree::MakeRowId(row_t row_id) {
+RTreePointer RTree::MakeRowId(int64_t row_id) {
 	RTreePointer pointer;
 	pointer.SetMetadata(static_cast<uint8_t>(RTreeNodeType::ROW_ID));
 	pointer.SetRowId(row_id);
 	return pointer;
-}
-
-RTreeNode &RTree::RefMutable(const RTreePointer &pointer) const {
-	auto &alloc = pointer.IsLeafPage() ? *leaf_allocator : *node_allocator;
-	return *alloc.Get<RTreeNode>(pointer, true);
-}
-
-const RTreeNode &RTree::Ref(const RTreePointer &pointer) const {
-	auto &alloc = pointer.IsLeafPage() ? *leaf_allocator : *node_allocator;
-	return *alloc.Get<const RTreeNode>(pointer, false);
 }
 
 void RTree::Free(RTreePointer &pointer) {
@@ -67,8 +87,7 @@ void RTree::Free(RTreePointer &pointer) {
 		Free(entry.pointer);
 	}
 	node.Clear();
-	auto &alloc = pointer.IsLeafPage() ? *leaf_allocator : *node_allocator;
-	alloc.Free(pointer);
+	pool.Free(pointer.Get());
 	pointer.Clear();
 }
 
@@ -82,10 +101,10 @@ void RTree::RebalanceSplitNodes(RTreeNode &src, RTreeNode &dst, bool split_axis,
 	const auto remaining = config.min_node_capacity - dst.GetCount();
 
 	// Setup a min heap to keep track of the entries that are closest to the split point
-	vector<pair<float, idx_t>> diff_heap;
+	std::vector<std::pair<float, idx_t>> diff_heap;
 	diff_heap.reserve(remaining);
 
-	auto cmp = [&](const pair<float, idx_t> &a, const pair<float, idx_t> &b) {
+	auto cmp = [&](const std::pair<float, idx_t> &a, const std::pair<float, idx_t> &b) {
 		return a.first > b.first;
 	};
 
@@ -108,7 +127,7 @@ void RTree::RebalanceSplitNodes(RTreeNode &src, RTreeNode &dst, bool split_axis,
 	// Sort the heap by entry idx so that we move the entries from the largest idx to the smallest
 	// Which allows us to SwapRemove all the ways
 	std::sort(diff_heap.begin(), diff_heap.end(),
-	          [&](const pair<float, idx_t> &a, const pair<float, idx_t> &b) { return a.second > b.second; });
+	          [&](const std::pair<float, idx_t> &a, const std::pair<float, idx_t> &b) { return a.second > b.second; });
 
 	// Now move over the selected entries to the destination node
 	for (const auto &pair : diff_heap) {
@@ -116,7 +135,7 @@ void RTree::RebalanceSplitNodes(RTreeNode &src, RTreeNode &dst, bool split_axis,
 	}
 }
 
-RTreeEntry RTree::SplitNode(RTreeEntry &entry) const {
+RTreeEntry RTree::SplitNode(RTreeEntry &entry) {
 
 	auto &left_node = RefMutable(entry.pointer);
 	D_ASSERT(left_node.GetCount() == config.max_node_capacity);
@@ -137,7 +156,7 @@ RTreeEntry RTree::SplitNode(RTreeEntry &entry) const {
 
 	idx_t q_counts[4] = {0, 0, 0, 0};
 	RTreeBounds q_bounds[4];
-	const auto q_assign = make_unsafe_uniq_array<uint8_t>(config.max_node_capacity);
+	const auto q_assign = std::unique_ptr<uint8_t[]>(new uint8_t[config.max_node_capacity]);
 	uint8_t q_node[4] = {0, 0, 0, 0};
 
 	// Figure out which quadrant each entry in the node belongs to
@@ -159,7 +178,7 @@ RTreeEntry RTree::SplitNode(RTreeEntry &entry) const {
 
 	// Create a temporary node for the first split
 	// Create a buffer to hold all the entries we are going to move
-	const auto entry_buffer = make_unsafe_uniq_array<RTreeEntry>(config.max_node_capacity);
+	const auto entry_buffer = std::unique_ptr<RTreeEntry[]>(new RTreeEntry[config.max_node_capacity]);
 	for (idx_t i = 0; i < config.max_node_capacity; i++) {
 		entry_buffer[i] = left_node[i];
 	}
@@ -168,7 +187,7 @@ RTreeEntry RTree::SplitNode(RTreeEntry &entry) const {
 	auto right_ptr = MakePage(entry.pointer.GetType());
 	auto &right_node = RefMutable(right_ptr);
 
-	const reference<RTreeNode> node_ref[2] = {left_node, right_node};
+	RTreeNode *const node_ref[2] = {&left_node, &right_node};
 
 	// Setup the first two nodes
 	if (q_counts[0] > q_counts[2]) {
@@ -228,7 +247,7 @@ RTreeEntry RTree::SplitNode(RTreeEntry &entry) const {
 		const auto q_idx = q_assign[i];
 		const auto n_idx = q_node[q_idx];
 		auto &dst = node_ref[n_idx];
-		dst.get().PushEntry(entry_buffer[i]);
+		dst->PushEntry(entry_buffer[i]);
 	}
 
 	// IF we join c0 with c1, we split along the y-axis
@@ -418,7 +437,7 @@ void RTree::RootInsert(RTreeEntry &root_entry, const RTreeEntry &new_entry) {
 //------------------------------------------------------------------------------
 // Delete
 //------------------------------------------------------------------------------
-DeleteResult RTree::NodeDelete(RTreeEntry &entry, const RTreeEntry &target, vector<RTreeEntry> &orphans) {
+DeleteResult RTree::NodeDelete(RTreeEntry &entry, const RTreeEntry &target, std::vector<RTreeEntry> &orphans) {
 	if (!entry.bounds.Intersects(target.bounds)) {
 		return {false, false, false};
 	}
@@ -426,7 +445,7 @@ DeleteResult RTree::NodeDelete(RTreeEntry &entry, const RTreeEntry &target, vect
 	return is_leaf ? LeafDelete(entry, target, orphans) : BranchDelete(entry, target, orphans);
 }
 
-DeleteResult RTree::BranchDelete(RTreeEntry &entry, const RTreeEntry &target, vector<RTreeEntry> &orphans) {
+DeleteResult RTree::BranchDelete(RTreeEntry &entry, const RTreeEntry &target, std::vector<RTreeEntry> &orphans) {
 	D_ASSERT(entry.pointer.IsBranchPage());
 
 	auto &node = RefMutable(entry.pointer);
@@ -489,7 +508,7 @@ DeleteResult RTree::BranchDelete(RTreeEntry &entry, const RTreeEntry &target, ve
 	return {true, shrunk, false};
 }
 
-DeleteResult RTree::LeafDelete(RTreeEntry &entry, const RTreeEntry &target, vector<RTreeEntry> &orphans) {
+DeleteResult RTree::LeafDelete(RTreeEntry &entry, const RTreeEntry &target, std::vector<RTreeEntry> &orphans) {
 	D_ASSERT(entry.pointer.IsLeafPage());
 
 	auto &node = RefMutable(entry.pointer);
@@ -498,7 +517,7 @@ DeleteResult RTree::LeafDelete(RTreeEntry &entry, const RTreeEntry &target, vect
 	// This is faster than a linear search
 	const auto it =
 	    std::lower_bound(node.begin(), node.end(), target.pointer.GetRowId(),
-	                     [](const RTreeEntry &item, const row_t &row) { return item.pointer.GetRowId() < row; });
+	                     [](const RTreeEntry &item, const int64_t &row) { return item.pointer.GetRowId() < row; });
 	if (it == node.end()) {
 		// Not found in this leaf
 		return {false, false, false};
@@ -565,7 +584,7 @@ void RTree::ReInsertNode(RTreeEntry &root, RTreeEntry &target) {
 void RTree::RootDelete(RTreeEntry &root, const RTreeEntry &target) {
 	D_ASSERT(root.pointer.IsSet());
 
-	vector<RTreeEntry> orphans;
+	std::vector<RTreeEntry> orphans;
 	const auto result = NodeDelete(root, target, orphans);
 
 	// We at least found the target entry
@@ -596,53 +615,117 @@ void RTree::RootDelete(RTreeEntry &root, const RTreeEntry &target) {
 	}
 }
 
-// Print as ascii tree
-string RTree::ToString() const {
-	string result;
+//------------------------------------------------------------------------------
+// Bulk Load
+//------------------------------------------------------------------------------
+void RTree::BulkLoad(std::vector<RTreeEntry> &entries) {
+	Reset();
+	if (entries.empty()) {
+		return;
+	}
+	const auto capacity = config.max_node_capacity;
 
+	// Sort by the minimum x, then pack vertical slices sorted by the center y into nodes, layer by layer
+	std::sort(entries.begin(), entries.end(), [](const RTreeEntry &a, const RTreeEntry &b) {
+		if (a.bounds.min.x != b.bounds.min.x) {
+			return a.bounds.min.x < b.bounds.min.x;
+		}
+		return a.pointer.GetRowId() < b.pointer.GetRowId();
+	});
+
+	const auto leaf_count = (entries.size() + capacity - 1) / capacity;
+	const auto slice_size = static_cast<idx_t>(std::ceil(std::sqrt(static_cast<double>(leaf_count)))) * capacity;
+
+	std::vector<RTreeEntry> curr_layer = std::move(entries);
+	std::vector<RTreeEntry> next_layer;
+	idx_t level = 0;
+	while (curr_layer.size() != 1) {
+		next_layer.clear();
+		next_layer.reserve((curr_layer.size() + capacity - 1) / capacity);
+
+		idx_t child_idx = capacity;
+		RTreePointer current_ptr;
+		bool needs_insertion = false;
+		auto finish_node = [&]() {
+			auto &node = RefMutable(current_ptr);
+			if (current_ptr.IsLeafPage()) {
+				node.SortEntriesByRowId();
+			}
+			node.Verify(capacity);
+			next_layer.emplace_back(current_ptr, node.GetBounds());
+			needs_insertion = false;
+		};
+
+		for (idx_t slice_begin = 0; slice_begin < curr_layer.size(); slice_begin += slice_size) {
+			const auto slice_end = MinValue<idx_t>(slice_begin + slice_size, curr_layer.size());
+			std::sort(
+			    curr_layer.begin() + static_cast<std::ptrdiff_t>(slice_begin),
+			    curr_layer.begin() + static_cast<std::ptrdiff_t>(slice_end),
+			    [](const RTreeEntry &a, const RTreeEntry &b) { return a.bounds.Center().y < b.bounds.Center().y; });
+			for (idx_t i = slice_begin; i < slice_end; i++) {
+				if (child_idx == capacity) {
+					current_ptr = MakePage(level == 0 ? RTreeNodeType::LEAF_PAGE : RTreeNodeType::BRANCH_PAGE);
+					child_idx = 0;
+					needs_insertion = true;
+				}
+				RefMutable(current_ptr).PushEntry(curr_layer[i]);
+				child_idx++;
+				if (child_idx == capacity) {
+					finish_node();
+				}
+			}
+		}
+		if (needs_insertion) {
+			finish_node();
+		}
+		level++;
+		std::swap(curr_layer, next_layer);
+	}
+
+	auto &top = curr_layer[0];
+	if (top.pointer.IsRowId()) {
+		// A single row: put it in a leaf
+		auto leaf = MakePage(RTreeNodeType::LEAF_PAGE);
+		RefMutable(leaf).PushEntry(top);
+		SetRoot(RTreeEntry {leaf, top.bounds});
+	} else {
+		SetRoot(top);
+	}
+}
+
+//------------------------------------------------------------------------------
+// ToString
+//------------------------------------------------------------------------------
+std::string RTree::ToString() const {
+	std::string result;
+	if (!root.pointer.IsSet()) {
+		return result;
+	}
 	struct PrintState {
 		RTreePointer pointer;
 		idx_t entry_idx;
 		explicit PrintState(const RTreePointer &pointer_p) : pointer(pointer_p), entry_idx(0) {
 		}
 	};
-
-	vector<PrintState> stack;
+	std::vector<PrintState> stack;
 	idx_t level = 0;
-
 	stack.emplace_back(root.pointer);
-
 	while (!stack.empty()) {
 		auto &frame = stack.back();
 		const auto &node = Ref(frame.pointer);
 		const auto count = node.GetCount();
-
 		if (frame.pointer.IsLeafPage()) {
 			while (frame.entry_idx < count) {
 				auto &entry = node[frame.entry_idx];
-				// TODO: Print entry
-				for (idx_t i = 0; i < level; i++) {
-					result += "  ";
-				}
-
-				result += "Leaf: " + std::to_string(entry.pointer.GetRowId()) + "\n";
-
+				result += std::string(level * 2, ' ') + "Leaf: " + std::to_string(entry.pointer.GetRowId()) + "\n";
 				frame.entry_idx++;
 			}
 			stack.pop_back();
 			level--;
 		} else {
-			D_ASSERT(frame.pointer.IsBranchPage());
 			if (frame.entry_idx < count) {
 				auto &entry = node[frame.entry_idx];
-
-				// TODO: Print entry
-				for (idx_t i = 0; i < level; i++) {
-					result += "  ";
-				}
-
-				result += "Branch: " + std::to_string(frame.entry_idx) + "\n";
-
+				result += std::string(level * 2, ' ') + "Branch: " + std::to_string(frame.entry_idx) + "\n";
 				frame.entry_idx++;
 				level++;
 				stack.emplace_back(entry.pointer);
@@ -652,12 +735,7 @@ string RTree::ToString() const {
 			}
 		}
 	}
-
 	return result;
 }
 
-void RTree::Print() const {
-	Printer::Print(ToString());
-}
-
-} // namespace duckdb
+} // namespace spatial

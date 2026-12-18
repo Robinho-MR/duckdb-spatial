@@ -23,6 +23,6 @@ CREATE INDEX my_idx_2 ON t1 USING RTREE (g1);
 
 # Check that we get the index scan plan
 query II
-EXPLAIN SELECT g1, id FROM t1 WHERE st_contains('POINT (1 2)'::GEOMETRY, g2);
+EXPLAIN ANALYZE SELECT g1, id FROM t1 WHERE st_contains('POINT (1 2)'::GEOMETRY, g2);
 ----
-physical_plan	<REGEX>:.*RTREE_INDEX_SCAN.*
+analyzed_plan	<REGEX>:.*Type: Index Scan.*

@@ -1,261 +1,209 @@
-#include "duckdb/common/vector/map_vector.hpp"
-#include "duckdb/common/vector/struct_vector.hpp"
-#include "spatial/spatial_types.hpp"
 #include "spatial/index/rtree/rtree_index.hpp"
-#include "spatial/index/rtree/rtree_module.hpp"
-#include "spatial/index/rtree/rtree_node.hpp"
 #include "spatial/index/rtree/rtree_scanner.hpp"
+#include "spatial/spatial_types.hpp"
 
-#include "duckdb/catalog/catalog.hpp"
-#include "duckdb/catalog/catalog_entry/duck_index_entry.hpp"
-#include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
-#include "duckdb/catalog/dependency_list.hpp"
-#include "duckdb/common/mutex.hpp"
-#include "duckdb/function/function_set.hpp"
-#include "duckdb/main/extension/extension_loader.hpp"
-#include "duckdb/optimizer/matcher/expression_matcher.hpp"
-#include "duckdb/planner/binder.hpp"
-#include "duckdb/planner/expression_iterator.hpp"
-#include "duckdb/planner/operator/logical_get.hpp"
-#include "duckdb/storage/data_table.hpp"
-#include "duckdb/storage/table/scan_state.hpp"
-#include "duckdb/storage/table/table_index_list.hpp"
-#include "duckdb/transaction/duck_transaction.hpp"
-#include "duckdb/transaction/local_storage.hpp"
+#include <string>
+#include <vector>
 
-namespace duckdb {
+namespace spatial {
 
-// BIND
-static unique_ptr<FunctionData> RTreeindexInfoBind(ClientContext &context, TableFunctionBindInput &input,
-                                                   vector<LogicalType> &return_types, vector<Identifier> &names) {
-	names.emplace_back("catalog_name");
-	return_types.emplace_back(LogicalType::VARCHAR);
+namespace {
 
-	names.emplace_back("schema_name");
-	return_types.emplace_back(LogicalType::VARCHAR);
-
-	names.emplace_back("index_name");
-	return_types.emplace_back(LogicalType::VARCHAR);
-
-	names.emplace_back("table_name");
-	return_types.emplace_back(LogicalType::VARCHAR);
-
-	return nullptr;
-}
-
-// INIT GLOBAL
-struct RTreeIndexInfoState final : public GlobalTableFunctionState {
-	idx_t offset = 0;
-	vector<reference<IndexCatalogEntry>> entries;
+//-------------------------------------------------------------------------
+// pragma_rtree_index_info()
+//-------------------------------------------------------------------------
+struct IndexInfoRow {
+	std::string catalog_name;
+	std::string schema_name;
+	std::string index_name;
+	std::string table_name;
 };
 
-static unique_ptr<GlobalTableFunctionState> RTreeIndexInfoInit(ClientContext &context, TableFunctionInitInput &input) {
-	auto result = make_uniq<RTreeIndexInfoState>();
+struct IndexInfoState {
+	std::vector<IndexInfoRow> rows;
+	idx_t position = 0;
+};
 
-	// scan all the schemas for indexes and collect them
-	auto schemas = Catalog::GetAllSchemas(context);
-	for (auto &schema : schemas) {
-		schema.get().Scan(context, CatalogType::INDEX_ENTRY, [&](CatalogEntry &entry) {
-			auto &index_entry = entry.Cast<IndexCatalogEntry>();
-			if (index_entry.index_type == RTreeIndex::TYPE_NAME) {
-				result->entries.push_back(index_entry);
-			}
-		});
-	};
-	return std::move(result);
+void IndexInfoBind(cxx::TableFunction::BindInput &input) {
+	auto varchar = input.GetContext().GetFactory().ParseType("VARCHAR");
+	input.AddResultColumn("catalog_name", varchar);
+	input.AddResultColumn("schema_name", varchar);
+	input.AddResultColumn("index_name", varchar);
+	input.AddResultColumn("table_name", varchar);
 }
 
-// EXECUTE
-static void RTreeIndexInfoExecute(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
-	auto &data = data_p.global_state->Cast<RTreeIndexInfoState>();
-	if (data.offset >= data.entries.size()) {
+void IndexInfoInit(cxx::TableFunction::InitGlobalInput &input) {
+	IndexInfoState state;
+	input.GetContext().VisitIndexes(RTreeIndex::TYPE_NAME, [&](cxx::VisitedIndex &visited) {
+		state.rows.push_back({std::string(visited.GetCatalogName()), std::string(visited.GetSchemaName()),
+		                      std::string(visited.GetIndexName()), std::string(visited.GetTableName())});
+	});
+	input.SetGlobalState<IndexInfoState>(std::move(state));
+}
+
+void IndexInfoExec(cxx::TableFunction::ExecInput &input) {
+	auto &state = input.GetGlobalState<IndexInfoState>();
+	auto &factory = input.GetContext().GetFactory();
+	auto chunk = input.GetOutputChunk();
+	const auto count = MinValue<idx_t>(chunk.GetCapacity(), state.rows.size() - state.position);
+	for (idx_t col = 0; col < 4; col++) {
+		chunk.GetVector(col).SetSize(count);
+	}
+	for (idx_t i = 0; i < count; i++) {
+		auto &row = state.rows[state.position++];
+		chunk.GetVector(0).SetValue(i, cxx::Value::Create(factory, cxx::varchar_t(row.catalog_name)));
+		chunk.GetVector(1).SetValue(i, cxx::Value::Create(factory, cxx::varchar_t(row.schema_name)));
+		chunk.GetVector(2).SetValue(i, cxx::Value::Create(factory, cxx::varchar_t(row.index_name)));
+		chunk.GetVector(3).SetValue(i, cxx::Value::Create(factory, cxx::varchar_t(row.table_name)));
+	}
+}
+
+//-------------------------------------------------------------------------
+// rtree_index_dump(index_name)
+//-------------------------------------------------------------------------
+struct IndexDumpBindData {
+	std::string index_name;
+	bool operator==(const IndexDumpBindData &other) const {
+		return index_name == other.index_name;
+	}
+};
+
+struct IndexDumpRow {
+	int32_t level;
+	RTreeBounds bounds;
+	//! Negative for a node
+	int64_t row_id;
+};
+
+struct IndexDumpState {
+	std::vector<IndexDumpRow> rows;
+	idx_t position = 0;
+};
+
+//! Splits `[catalog.][schema.]name` at its dots
+std::vector<std::string> SplitQualifiedName(const std::string &name) {
+	std::vector<std::string> parts;
+	std::string current;
+	for (auto c : name) {
+		if (c == '.') {
+			parts.push_back(current);
+			current.clear();
+		} else {
+			current += c;
+		}
+	}
+	parts.push_back(current);
+	return parts;
+}
+
+void IndexDumpBind(cxx::TableFunction::BindInput &input) {
+	auto argument = input.GetConstantArgument(0);
+	if (argument.IsNull()) {
+		throw BinderException("rtree_index_dump: the index name must not be NULL");
+	}
+	IndexDumpBindData data;
+	data.index_name = std::string(argument.Get<cxx::varchar_t>().view());
+
+	auto &factory = input.GetContext().GetFactory();
+	input.AddResultColumn("level", factory.ParseType("INTEGER"));
+	input.AddResultColumn("bounds", GeoTypes::BOX_2DF().ToCxx(factory));
+	input.AddResultColumn("row_id", factory.ParseType("BIGINT"));
+	input.SetBindData<IndexDumpBindData>(std::move(data));
+}
+
+void IndexDumpInit(cxx::TableFunction::InitGlobalInput &input) {
+	auto &data = input.GetBindData<IndexDumpBindData>();
+	IndexDumpState state;
+
+	auto parts = SplitQualifiedName(data.index_name);
+	if (parts.size() > 3) {
+		throw BinderException("Index " + data.index_name + " not found");
+	}
+	cxx::IndexVisitFilter filter;
+	filter.index_name = parts.back();
+	if (parts.size() >= 2) {
+		filter.schema = parts[parts.size() - 2];
+	}
+	if (parts.size() == 3) {
+		filter.catalog = parts[0];
+	}
+	bool found = false;
+	input.GetContext().VisitIndexes(
+	    RTreeIndex::TYPE_NAME,
+	    [&](cxx::VisitedIndex &visited) {
+		    found = true;
+		    visited.Stop();
+		    auto &tree = visited.GetIndex<RTreeIndex>().GetTree();
+		    auto &root = tree.GetRoot();
+		    if (!root.pointer.IsSet()) {
+			    return;
+		    }
+		    RTreeScanner scanner;
+		    scanner.Init(root);
+		    scanner.Scan(tree, [&](const RTreeEntry &entry, const idx_t &level) {
+			    state.rows.push_back({static_cast<int32_t>(level), entry.bounds,
+			                          entry.pointer.IsRowId() ? entry.pointer.GetRowId() : -1});
+			    return RTreeScanResult::CONTINUE;
+		    });
+	    },
+	    filter);
+	if (!found) {
+		throw BinderException("Index " + data.index_name + " not found");
+	}
+	input.SetGlobalState<IndexDumpState>(std::move(state));
+}
+
+void IndexDumpExec(cxx::TableFunction::ExecInput &input) {
+	auto &state = input.GetGlobalState<IndexDumpState>();
+	auto chunk = input.GetOutputChunk();
+	const auto count = MinValue<idx_t>(chunk.GetCapacity(), state.rows.size() - state.position);
+	if (count == 0) {
 		return;
 	}
+	auto level_vec = chunk.GetVector(0);
+	auto bounds_vec = chunk.GetVector(1);
+	auto row_id_vec = chunk.GetVector(2);
+	level_vec.SetSize(count);
+	bounds_vec.SetSize(count);
+	row_id_vec.SetSize(count);
 
-	idx_t row = 0;
-	while (data.offset < data.entries.size() && row < STANDARD_VECTOR_SIZE) {
-		auto &index_entry = data.entries[data.offset++].get();
-		auto &table_entry = index_entry.schema.catalog.GetEntry<TableCatalogEntry>(
-		    context, QualifiedName(index_entry.schema.catalog.GetName(), index_entry.GetSchemaName(),
-		                           index_entry.GetTableName()));
-		auto &storage = table_entry.GetStorage();
-		bool found_index = false;
-
-		auto &table_info = *storage.GetDataTableInfo();
-		table_info.BindIndexes(context, RTreeIndex::TYPE_NAME);
-		for (auto entry : table_info.GetIndexes().IndexEntries()) {
-			if (entry->GetBindState() != IndexBindState::BOUND || RTreeIndex::TYPE_NAME != entry->GetIndexType()) {
-				continue;
-			}
-			if (entry->GetName() == index_entry.name) {
-				found_index = true;
-				break;
-			}
-		};
-
-		if (!found_index) {
-			throw BinderException("Index %s not found", index_entry.name);
-		}
-
-		idx_t col = 0;
-
-		output.data[col++].SetValue(row, Value(index_entry.catalog.GetName()));
-		output.data[col++].SetValue(row, Value(index_entry.schema.name.GetIdentifierName()));
-		output.data[col++].SetValue(row, Value(index_entry.name.GetIdentifierName()));
-		output.data[col++].SetValue(row, Value(table_entry.name.GetIdentifierName()));
-
-		row++;
+	auto level_data = level_vec.GetDataMutable<int32_t>();
+	float *bounds_data[4];
+	for (idx_t i = 0; i < 4; i++) {
+		bounds_data[i] = bounds_vec.GetChild(i).GetDataMutable<float>();
 	}
-	output.SetChildCardinality(row);
-}
-
-static shared_ptr<IndexEntry> TryGetIndex(ClientContext &context, const string &index_name) {
-	auto qname = QualifiedName::Parse(index_name);
-
-	// look up the index name in the catalog
-	Binder::BindSchemaOrCatalog(context, qname);
-	auto &index_entry =
-	    Catalog::GetEntry(context, CatalogType::INDEX_ENTRY, qname.Catalog(), qname.Schema(), qname.Name())
-	        .Cast<IndexCatalogEntry>();
-	auto &table_entry = Catalog::GetEntry(context, CatalogType::TABLE_ENTRY, qname.Catalog(),
-	                                      index_entry.GetSchemaName(), index_entry.GetTableName())
-	                        .Cast<TableCatalogEntry>();
-
-	auto &storage = table_entry.GetStorage();
-
-	auto &table_info = *storage.GetDataTableInfo();
-	table_info.BindIndexes(context, RTreeIndex::TYPE_NAME);
-	for (auto entry : table_info.GetIndexes().IndexEntries()) {
-		if (entry->GetBindState() != IndexBindState::BOUND || RTreeIndex::TYPE_NAME != entry->GetIndexType()) {
-			continue;
-		}
-		if (entry->GetName() == index_entry.name) {
-			return entry;
-		}
-	};
-
-	return nullptr;
-}
-
-//-------------------------------------------------------------------------
-// RTree Index Dump
-//-------------------------------------------------------------------------
-// BIND
-struct RTreeIndexDumpBindData final : public TableFunctionData {
-	string index_name;
-};
-
-static unique_ptr<FunctionData> RTreeIndexDumpBind(ClientContext &context, TableFunctionBindInput &input,
-                                                   vector<LogicalType> &return_types, vector<Identifier> &names) {
-	auto result = make_uniq<RTreeIndexDumpBindData>();
-
-	result->index_name = input.inputs[0].GetValue<string>();
-
-	// Return types
-	names.emplace_back("level");
-	return_types.emplace_back(LogicalType::INTEGER);
-
-	names.emplace_back("bounds");
-	return_types.emplace_back(GeoTypes::BOX_2DF());
-
-	names.emplace_back("row_id");
-	return_types.emplace_back(LogicalType::ROW_TYPE);
-
-	return std::move(result);
-}
-
-// INIT
-struct RTreeIndexDumpStackFrame {
-	RTreePointer pointer;
-	idx_t entry_idx = 0;
-	RTreeIndexDumpStackFrame(const RTreePointer &pointer_p, idx_t entry_idx_p)
-	    : pointer(pointer_p), entry_idx(entry_idx_p) {
-	}
-};
-
-struct RTreeIndexDumpState final : public GlobalTableFunctionState {
-	IndexReadHandle<RTreeIndex> index_handle;
-	RTreeScanner scanner;
-
-public:
-	explicit RTreeIndexDumpState(IndexReadHandle<RTreeIndex> index_handle_p) : index_handle(std::move(index_handle_p)) {
-	}
-};
-
-static unique_ptr<GlobalTableFunctionState> RTreeIndexDumpInit(ClientContext &context, TableFunctionInitInput &input) {
-	auto &bind_data = input.bind_data->Cast<RTreeIndexDumpBindData>();
-
-	auto index_entry = TryGetIndex(context, bind_data.index_name);
-	if (!index_entry) {
-		throw BinderException("Index %s not found", bind_data.index_name);
-	}
-
-	auto result = make_uniq<RTreeIndexDumpState>(index_entry->GetReadHandle<RTreeIndex>());
-	const auto &root_entry = result->index_handle->tree->GetRoot();
-
-	if (root_entry.pointer.IsSet()) {
-		result->scanner.Init(root_entry);
-	}
-	return std::move(result);
-}
-
-// EXECUTE
-static void RTreeIndexDumpExecute(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
-	auto &state = data_p.global_state->Cast<RTreeIndexDumpState>();
-
-	idx_t output_idx = 0;
-
-	auto level_data = FlatVector::GetDataMutable<int32_t>(output.data[0]);
-	auto &bounds_vectors = StructVector::GetEntries(output.data[1]);
-	auto xmin_data = FlatVector::GetDataMutable<float>(bounds_vectors[0]);
-	auto ymin_data = FlatVector::GetDataMutable<float>(bounds_vectors[1]);
-	auto xmax_data = FlatVector::GetDataMutable<float>(bounds_vectors[2]);
-	auto ymax_data = FlatVector::GetDataMutable<float>(bounds_vectors[3]);
-	auto rowid_data = FlatVector::GetDataMutable<row_t>(output.data[2]);
-
-	const auto &tree = *state.index_handle->tree;
-
-	state.scanner.Scan(tree, [&](const RTreeEntry &entry, const idx_t &level) {
-		level_data[output_idx] = UnsafeNumericCast<int32_t>(level);
-		xmin_data[output_idx] = entry.bounds.min.x;
-		ymin_data[output_idx] = entry.bounds.min.y;
-		xmax_data[output_idx] = entry.bounds.max.x;
-		ymax_data[output_idx] = entry.bounds.max.y;
-		if (entry.pointer.IsRowId()) {
-			rowid_data[output_idx] = entry.pointer.GetRowId();
+	auto row_id_data = row_id_vec.GetDataMutable<int64_t>();
+	for (idx_t i = 0; i < count; i++) {
+		auto &row = state.rows[state.position++];
+		level_data[i] = row.level;
+		bounds_data[0][i] = row.bounds.min.x;
+		bounds_data[1][i] = row.bounds.min.y;
+		bounds_data[2][i] = row.bounds.max.x;
+		bounds_data[3][i] = row.bounds.max.y;
+		if (row.row_id < 0) {
+			row_id_vec.SetNull(i);
 		} else {
-			FlatVector::SetNull(output.data[2], output_idx, true);
+			row_id_data[i] = row.row_id;
 		}
-		output_idx++;
-		if (output_idx == STANDARD_VECTOR_SIZE) {
-			// We've filled the result vector, yield!
-			return RTreeScanResult::YIELD;
-		}
-		return RTreeScanResult::CONTINUE;
-	});
-
-	FlatVector::SetSize(bounds_vectors[0], count_t(output_idx));
-	FlatVector::SetSize(bounds_vectors[1], count_t(output_idx));
-	FlatVector::SetSize(bounds_vectors[2], count_t(output_idx));
-	FlatVector::SetSize(bounds_vectors[3], count_t(output_idx));
-	output.SetChildCardinality(output_idx);
+	}
 }
 
-//-------------------------------------------------------------------------
-// Register
-//-------------------------------------------------------------------------
-void RTreeModule::RegisterIndexPragmas(ExtensionLoader &loader) {
+} // namespace
 
-	TableFunction info_function("pragma_rtree_index_info", {}, RTreeIndexInfoExecute, RTreeindexInfoBind,
-	                            RTreeIndexInfoInit);
+void RegisterRTreeIndexPragmas(ExtensionLoader &loader) {
+	auto &factory = loader.GetFactory();
 
-	loader.RegisterFunction(info_function);
+	auto info = cxx::TableFunction::Create(factory);
+	info.SetName("pragma_rtree_index_info");
+	info.SetBindCallback(IndexInfoBind).SetInitGlobalCallback(IndexInfoInit).SetExecCallback(IndexInfoExec);
+	loader.GetExtension().Register(info);
 
-	TableFunction dump_function("rtree_index_dump",
-	                            FunctionSignature().AddPositionalOnly("index_name", LogicalType::VARCHAR),
-	                            RTreeIndexDumpExecute, RTreeIndexDumpBind, RTreeIndexDumpInit);
-
-	loader.RegisterFunction(dump_function);
+	auto dump = cxx::TableFunction::Create(factory);
+	dump.SetName("rtree_index_dump");
+	dump.WithSignature(
+	    [&](cxx::FunctionSignature &sig) { sig.AddParameter("index_name", factory.ParseType("VARCHAR")); });
+	dump.SetBindCallback(IndexDumpBind).SetInitGlobalCallback(IndexDumpInit).SetExecCallback(IndexDumpExec);
+	loader.GetExtension().Register(dump);
 }
 
-} // namespace duckdb
+} // namespace spatial

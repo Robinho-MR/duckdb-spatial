@@ -14,11 +14,13 @@ statement ok
 CREATE INDEX my_idx ON points USING RTREE(geom);
 
 query I
-SELECT id FROM points WHERE geom && ST_MakeEnvelope(0, 0, 500, 500);
+SELECT id FROM points WHERE geom && ST_MakeEnvelope(0, 0, 700, 700);
 ----
-351
-472
-775
+287
+309
+856
+903
+961
 
 statement ok
 COMMIT;

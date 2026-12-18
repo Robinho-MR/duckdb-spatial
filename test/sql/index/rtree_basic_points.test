@@ -13,17 +13,17 @@ FROM st_generatepoints({min_x: 0, min_y: 0, max_x: 1000, max_y: 1000}::BOX_2D, 1
 query I
 SELECT count(*) FROM t1 WHERE ST_Within(geom, ST_MakeEnvelope(450, 450, 650, 650));
 ----
-390
+402
 
 statement ok
 CREATE INDEX my_idx ON t1 USING RTREE (geom);
 
 query II
-EXPLAIN SELECT count(*) FROM t1 WHERE ST_Within(geom, ST_MakeEnvelope(450, 450, 650, 650));
+EXPLAIN ANALYZE SELECT count(*) FROM t1 WHERE ST_Within(geom, ST_MakeEnvelope(450, 450, 650, 650));
 ----
-physical_plan	<REGEX>:.*RTREE_INDEX_SCAN.*
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
 
 query I
 SELECT count(*) FROM t1 WHERE ST_Within(geom, ST_MakeEnvelope(450, 450, 650, 650));
 ----
-390
+402

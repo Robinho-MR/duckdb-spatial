@@ -47,9 +47,9 @@ SET checkpoint_threshold='1GB';
 
 # Binding the index applies the buffered appends
 query II
-EXPLAIN SELECT count(*) FROM t1 WHERE ST_Within(geom, ST_MakeEnvelope(9.5, 9.5, 20.5, 20.5));
+EXPLAIN ANALYZE SELECT count(*) FROM t1 WHERE ST_Within(geom, ST_MakeEnvelope(9.5, 9.5, 20.5, 20.5));
 ----
-physical_plan	<REGEX>:.*RTREE_INDEX_SCAN.*
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
 
 query I
 SELECT count(*) FROM t1 WHERE ST_Within(geom, ST_MakeEnvelope(9.5, 9.5, 20.5, 20.5));

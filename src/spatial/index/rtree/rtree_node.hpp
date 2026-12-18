@@ -1,11 +1,11 @@
 #pragma once
 
 #include "spatial/geometry/bbox.hpp"
-#include "duckdb/execution/index/index_pointer.hpp"
 
 #include <algorithm>
+#include <cstdint>
 
-namespace duckdb {
+namespace spatial {
 
 //-------------------------------------------------------------
 // RTree Pointer
@@ -17,21 +17,36 @@ enum class RTreeNodeType : uint8_t {
 	BRANCH_PAGE = 2,
 };
 
-class RTreePointer final : public IndexPointer {
-	static constexpr idx_t AND_ROW_ID = 0x00FFFFFFFFFFFFFF;
+//! A row id or a node of the tree: the node type in the top byte, the row id or node id in the 56 bits below
+class RTreePointer {
+	static constexpr uint64_t AND_PAYLOAD = 0x00FFFFFFFFFFFFFF;
+	static constexpr uint8_t SHIFT_METADATA = 56;
 
 public:
 	RTreePointer() = default;
-	explicit RTreePointer(const IndexPointer &ptr) : IndexPointer(ptr) {
+
+	uint64_t Get() const {
+		return data & AND_PAYLOAD;
+	}
+	void Set(uint64_t value) {
+		data = (data & ~AND_PAYLOAD) | (value & AND_PAYLOAD);
+	}
+	uint8_t GetMetadata() const {
+		return static_cast<uint8_t>(data >> SHIFT_METADATA);
+	}
+	void SetMetadata(uint8_t metadata) {
+		data = (data & AND_PAYLOAD) | (static_cast<uint64_t>(metadata) << SHIFT_METADATA);
+	}
+	void Clear() {
+		data = 0;
 	}
 
-	//! Get the RowID from this pointer
-	row_t GetRowId() const {
-		return static_cast<row_t>(Get());
+	int64_t GetRowId() const {
+		return static_cast<int64_t>(Get());
 	}
 
-	void SetRowId(const row_t row_id) {
-		Set(UnsafeNumericCast<idx_t>(row_id));
+	void SetRowId(const int64_t row_id) {
+		Set(static_cast<uint64_t>(row_id));
 	}
 
 	RTreeNodeType GetType() const {
@@ -54,11 +69,8 @@ public:
 		return Get() != 0;
 	}
 
-	//! Assign operator
-	RTreePointer &operator=(const IndexPointer &ptr) {
-		Set(ptr.Get());
-		return *this;
-	}
+private:
+	uint64_t data = 0;
 };
 
 using RTreeBounds = Box2D<float>;
@@ -70,17 +82,15 @@ struct RTreeEntry {
 	RTreeEntry(const RTreePointer &pointer_p, const RTreeBounds &bounds_p) : pointer(pointer_p), bounds(bounds_p) {
 	}
 	void Clear() {
-		pointer.Set(0);
+		pointer.Clear();
 	}
 };
 
+//! A node: a count followed by its entries, in the same allocation
 struct alignas(RTreeEntry) RTreeNode {
-	// Delete constructor too
 	RTreeNode() = delete;
-	// Delete copy
 	RTreeNode(const RTreeNode &) = delete;
 	RTreeNode &operator=(const RTreeNode &) = delete;
-	// Delete move
 	RTreeNode(RTreeNode &&) = delete;
 	RTreeNode &operator=(RTreeNode &&) = delete;
 
@@ -92,8 +102,7 @@ public:
 	RTreeBounds GetBounds() const {
 		RTreeBounds result;
 		for (idx_t i = 0; i < count; i++) {
-			auto &entry = begin()[i];
-			result.Union(entry.bounds);
+			result.Union(begin()[i].bounds);
 		}
 		return result;
 	}
@@ -106,8 +115,7 @@ public:
 		begin()[count++] = entry;
 	}
 
-	// Swap the last entry with the entry at the given index and decrement the count
-	// This does NOT preserve the order of the entries
+	//! Moves the last entry to `idx` and removes it; does not preserve the order
 	RTreeEntry SwapRemove(const idx_t idx) {
 		D_ASSERT(idx < count);
 		const auto result = begin()[idx];
@@ -115,9 +123,7 @@ public:
 		return result;
 	}
 
-	// Remove the entry at the given index, decrement the count and compact the entries
-	// by copying all entries after the removed entry one position to the left
-	// This preserves the order of the entries
+	//! Removes the entry at `idx`, preserving the order of the others
 	RTreeEntry CompactRemove(const idx_t idx) {
 		D_ASSERT(idx < count);
 		const auto result = begin()[idx];
@@ -131,15 +137,14 @@ public:
 	void Verify(const idx_t capacity) const {
 #ifdef DEBUG
 		D_ASSERT(count <= capacity);
-		if (count != 0) {
-			if (begin()[0].pointer.GetType() == RTreeNodeType::ROW_ID) {
-				// This is a leaf node, rowids should be sorted
-				const auto ok = std::is_sorted(begin(), end(), [](const RTreeEntry &a, const RTreeEntry &b) {
-					return a.pointer.GetRowId() < b.pointer.GetRowId();
-				});
-				D_ASSERT(ok);
-			}
+		if (count != 0 && begin()[0].pointer.IsRowId()) {
+			// a leaf keeps its row ids sorted
+			D_ASSERT(std::is_sorted(begin(), end(), [](const RTreeEntry &a, const RTreeEntry &b) {
+				return a.pointer.GetRowId() < b.pointer.GetRowId();
+			}));
 		}
+#else
+		(void)capacity;
 #endif
 	}
 
@@ -156,8 +161,6 @@ public:
 
 public: // Collection interface
 	RTreeEntry *begin() {
-		// This is slightly unsafe, but the entries are always laid out after the RTreeNode in memory
-		// inside the same buffer. This is a performance optimization to avoid an additional pointer indirection.
 		return reinterpret_cast<RTreeEntry *>(this + 1);
 	}
 	RTreeEntry *end() {
@@ -184,9 +187,7 @@ private:
 	uint32_t count;
 
 public:
-	// We got 20 bytes for the future
-	// make this public so compiler stops warning about unused fields
 	uint8_t _unused[20] = {};
 };
 
-} // namespace duckdb
+} // namespace spatial

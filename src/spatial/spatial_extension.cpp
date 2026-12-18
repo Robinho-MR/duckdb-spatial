@@ -2,6 +2,7 @@
 
 #include "duckdb_cpp_extension.hpp"
 
+#include "spatial/index/rtree/rtree_index.hpp"
 #include "spatial/modules/gdal/gdal_module.hpp"
 #if SPATIAL_USE_GEOS
 #include "spatial/modules/geos/geos_module.hpp"
@@ -42,7 +43,10 @@ void LoadSpatial(ExtensionLoader &loader) {
 	RegisterShapefileModule(loader);
 	RegisterMapboxVectorTileModule(loader);
 
-	// Not ported yet: the window functions (ST_ClusterDBSCAN, ST_ClusterKMeans), the R-tree index and the spatial join
+	RTreeIndex::Register(loader);
+	RegisterRTreeIndexPragmas(loader);
+
+	// Not ported yet: the window functions (ST_ClusterDBSCAN, ST_ClusterKMeans) and the spatial join
 }
 
 } // namespace spatial

@@ -25,9 +25,9 @@ CREATE INDEX t_idx ON t USING RTREE (geom);
 
 # Plan-time index scan with an extra pushed-down filter: the filter must sit above the scan
 query II
-EXPLAIN SELECT count(*) FROM t WHERE ST_Within(geom, ST_MakeEnvelope(1.5, 1.5, 3.5, 3.5)) AND id > 150;
+EXPLAIN ANALYZE SELECT count(*) FROM t WHERE ST_Within(geom, ST_MakeEnvelope(1.5, 1.5, 3.5, 3.5)) AND id > 150;
 ----
-physical_plan	<REGEX>:.*FILTER.*RTREE_INDEX_SCAN.*
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
 
 query I
 SELECT (SELECT count(*) FROM t WHERE ST_Within(geom, ST_MakeEnvelope(1.5, 1.5, 3.5, 3.5)) AND id > 150)

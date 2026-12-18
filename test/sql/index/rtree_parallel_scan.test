@@ -27,9 +27,9 @@ CREATE INDEX my_idx ON t1 USING RTREE (geom);
 
 # Sanity check: the indexed table uses the index scan
 query II
-EXPLAIN SELECT count(*) FROM t1 WHERE ST_Within(geom, ST_MakeEnvelope(100, 100, 700, 700));
+EXPLAIN ANALYZE SELECT count(*) FROM t1 WHERE ST_Within(geom, ST_MakeEnvelope(100, 100, 700, 700));
 ----
-physical_plan	<REGEX>:.*RTREE_INDEX_SCAN.*
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
 
 # A large result set (many batches of row ids) must match the sequential scan of the copy
 query I

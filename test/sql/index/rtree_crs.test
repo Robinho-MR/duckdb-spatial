@@ -23,9 +23,9 @@ CREATE INDEX my_idx ON t1 USING RTREE (geom);
 
 # Check that we get the index scan plan
 query II
-EXPLAIN SELECT * FROM t1 WHERE ST_Within(geom, ST_MakeEnvelope(1.5, 1.5, 3.5, 3.5));
+EXPLAIN ANALYZE SELECT * FROM t1 WHERE ST_Within(geom, ST_MakeEnvelope(1.5, 1.5, 3.5, 3.5));
 ----
-physical_plan	<REGEX>:.*RTREE_INDEX_SCAN.*
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
 
 # Check that the index scan returns the correct results
 query I
@@ -49,9 +49,9 @@ statement ok
 SET profiling_renderer_settings = MAP {'operator_casing': 'upper'};
 
 query II
-EXPLAIN SELECT * FROM t1 WHERE ST_Within(geom, ST_MakeEnvelope(0.5, 0.5, 4.5, 4.5));
+EXPLAIN ANALYZE SELECT * FROM t1 WHERE ST_Within(geom, ST_MakeEnvelope(0.5, 0.5, 4.5, 4.5));
 ----
-physical_plan	<REGEX>:.*RTREE_INDEX_SCAN.*
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
 
 query I
 SELECT count(*) FROM t1 WHERE ST_Within(geom, ST_MakeEnvelope(0.5, 0.5, 4.5, 4.5));
