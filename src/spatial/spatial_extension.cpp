@@ -32,6 +32,7 @@ void LoadSpatial(ExtensionLoader &loader) {
 	RegisterSpatialCastFunctions(loader);
 	RegisterSpatialScalarFunctions(loader);
 	RegisterSpatialAggregateFunctions(loader);
+	RegisterSpatialWindowFunctions(loader);
 	RegisterSpatialTableFunctions(loader);
 
 	RegisterProjModule(loader);
@@ -46,7 +47,7 @@ void LoadSpatial(ExtensionLoader &loader) {
 	RTreeIndex::Register(loader);
 	RegisterRTreeIndexPragmas(loader);
 
-	// Not ported yet: the window functions (ST_ClusterDBSCAN, ST_ClusterKMeans) and the spatial join
+	// Not ported yet: the spatial join
 }
 
 } // namespace spatial

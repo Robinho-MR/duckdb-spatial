@@ -432,7 +432,8 @@ SELECT 'shapes', 620000 + i, NULL, circle(-800 - i * 10, -800) FROM range(5) r(i
 statement ok
 CREATE TABLE params AS SELECT * FROM (VALUES ('points', 1, 20), ('polygons', 1, 20), ('shapes', 0.5, 3)) AS t(kind, eps, minpoints);
 
-# One spatial join per kind (joining on the kind as well would turn this into a hash join)
+# One spatial join per kind (joining on the kind as well would turn this into a hash join). The shapes also compare
+# their boxes first, like the spatial join does: lines of 64 or more vertices that are far apart get a distance of 0.
 statement ok
 CREATE TABLE neighbours AS
 SELECT 'points' AS kind, a.id AS lhs, b.id AS rhs
@@ -442,7 +443,9 @@ SELECT 'polygons' AS kind, a.id AS lhs, b.id AS rhs
 FROM (FROM inputs WHERE kind = 'polygons') a JOIN (FROM inputs WHERE kind = 'polygons') b ON ST_DWithin(a.geom, b.geom, 1)
 UNION ALL
 SELECT 'shapes' AS kind, a.id AS lhs, b.id AS rhs
-FROM (FROM inputs WHERE kind = 'shapes') a JOIN (FROM inputs WHERE kind = 'shapes') b ON ST_DWithin(a.geom, b.geom, 0.5);
+FROM (FROM inputs WHERE kind = 'shapes') a JOIN (FROM inputs WHERE kind = 'shapes') b ON ST_DWithin(a.geom, b.geom, 0.5)
+	AND ST_XMin(a.geom) - 0.5 <= ST_XMax(b.geom) AND ST_XMin(b.geom) - 0.5 <= ST_XMax(a.geom)
+	AND ST_YMin(a.geom) - 0.5 <= ST_YMax(b.geom) AND ST_YMin(b.geom) - 0.5 <= ST_YMax(a.geom);
 
 statement ok
 CREATE TABLE core AS
