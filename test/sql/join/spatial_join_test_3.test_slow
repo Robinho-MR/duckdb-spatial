@@ -42,7 +42,7 @@ INSERT INTO t2 SELECT
 FROM generate_series(0, 1000, 20) r1(x), generate_series(0, 1000, 20) r2(y);
 
 statement ok
-set disabled_optimizers='extension';
+SET enable_overlap_join=false;
 
 query II
 EXPLAIN SELECT * FROM t1 JOIN t2 ON st_intersects(t1.g, t2.g);
@@ -54,12 +54,12 @@ SELECT t1.i, t2.i, t1.g, t2.g FROM t1 JOIN t2 ON st_intersects(t1.g, t2.g) ORDER
 ----
 
 statement ok
-set disabled_optimizers='';
+SET enable_overlap_join=true;
 
 query II
 EXPLAIN SELECT * FROM t1 JOIN t2 ON st_intersects(t1.g, t2.g);
 ----
-physical_plan	<REGEX>:.*SPATIAL_JOIN.*
+physical_plan	<REGEX>:.*OVERLAP_JOIN.*
 
 query I rowsort resultset
 SELECT t1.i, t2.i, t1.g, t2.g FROM t1 JOIN t2 ON st_intersects(t1.g, t2.g) ORDER BY ALL;

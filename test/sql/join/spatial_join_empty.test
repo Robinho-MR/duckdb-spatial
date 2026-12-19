@@ -20,14 +20,14 @@ statement ok
 CREATE TABLE rhs(geom geometry, id integer);
 
 statement ok
-pragma disabled_optimizers='extension'
+SET enable_overlap_join=false
 
 query IIII rowsort left_join_result
 SELECT * FROM lhs LEFT JOIN rhs ON ST_Intersects(lhs.geom, rhs.geom);
 ----
 
 statement ok
-pragma disabled_optimizers=''
+SET enable_overlap_join=true
 
 query IIII rowsort left_join_result
 SELECT * FROM lhs LEFT JOIN rhs ON ST_Intersects(lhs.geom, rhs.geom);

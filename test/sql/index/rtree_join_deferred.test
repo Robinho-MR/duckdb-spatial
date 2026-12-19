@@ -2,9 +2,8 @@
 # group: [index]
 
 # Test that a spatial join can probe an R-tree index through its pushed-down bounding-box filter:
-# the probe-side seq scan is replaced with a "deferred bounds" index scan that resolves its query
-# bounds at runtime from the filter the join pushes, falling back to a full table scan when the
-# filter does not arrive or is not selective enough.
+# the probe-side scan resolves its query bounds at runtime from the optional filter the join pushes,
+# falling back to a full table scan when the filter does not arrive or is not selective enough.
 require spatial
 
 statement ok
@@ -31,16 +30,18 @@ statement ok
 CREATE TABLE build_large AS SELECT point::GEOMETRY AS geom
 FROM st_generatepoints({min_x: 0, min_y: 0, max_x: 1000, max_y: 1000}::BOX_2D, 100, 8);
 
-# The probe side of a spatial join over an indexed geometry column becomes a deferred-bounds index scan
+# The probe-side scan of an overlap join over an indexed geometry column scans the index with the bounds the join
+# pushes once its build side is complete
 query II
-EXPLAIN SELECT count(*) FROM probe p JOIN build_small b ON ST_Intersects(p.geom, b.geom);
+EXPLAIN ANALYZE SELECT count(*) FROM probe p JOIN build_small b ON ST_Intersects(p.geom, b.geom);
 ----
-physical_plan	<REGEX>:.*RTREE_INDEX_SCAN.*
+analyzed_plan	<REGEX>:.*OVERLAP_JOIN.*Type: Index Scan.*
 
+# Not when the build side covers the whole table
 query II
-EXPLAIN SELECT count(*) FROM probe p JOIN build_small b ON ST_Intersects(p.geom, b.geom);
+EXPLAIN ANALYZE SELECT count(*) FROM probe p JOIN build_large b ON ST_Intersects(p.geom, b.geom);
 ----
-physical_plan	<REGEX>:.*deferred.*
+analyzed_plan	<!REGEX>:.*Type: Index Scan.*
 
 # Selective build side: the scan uses the index internally, results must match the non-indexed table
 query I

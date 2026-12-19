@@ -18,4 +18,4 @@ FROM
 query II
 EXPLAIN SELECT * FROM t1 p1 JOIN t1 p2 ON ST_Intersects(p1.geom, p2.geom) where ST_Area(ST_Intersection(p1.geom, p2.geom)) > 0;
 ----
-physical_plan	<REGEX>:.*SPATIAL_JOIN.*Join Type: INNER.*
+physical_plan	<REGEX>:.*OVERLAP_JOIN.*Join Type: INNER.*

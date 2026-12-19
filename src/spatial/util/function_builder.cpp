@@ -92,6 +92,40 @@ bool HasGeometry(const LogicalType &type) {
 	return TypeVisitor::Contains(type, LogicalTypeId::GEOMETRY);
 }
 
+//! Whether an overload is only true where the boxes of its two GEOMETRY arguments intersect, widened by the distance
+//! argument of ST_DWithin: a join on it is planned as an overlap join
+bool IsOverlapPredicate(const ScalarVariantInfo &info, idx_t &expand_argument) {
+	static constexpr const char *PREDICATES[] = {"&&",
+	                                             "ST_Intersects_Extent",
+	                                             "ST_Equals",
+	                                             "ST_Intersects",
+	                                             "ST_Touches",
+	                                             "ST_Crosses",
+	                                             "ST_Within",
+	                                             "ST_Contains",
+	                                             "ST_Overlaps",
+	                                             "ST_Covers",
+	                                             "ST_CoveredBy",
+	                                             "ST_ContainsProperly",
+	                                             "ST_WithinProperly"};
+	auto &params = info.parameters;
+	if (info.return_type.id() != LogicalTypeId::BOOLEAN || params.size() < 2 ||
+	    params[0].second.id() != LogicalTypeId::GEOMETRY || params[1].second.id() != LogicalTypeId::GEOMETRY) {
+		return false;
+	}
+	if (StringUtil::CIEquals(info.name, "ST_DWithin")) {
+		expand_argument = 2;
+		return params.size() == 3;
+	}
+	expand_argument = 0;
+	for (auto name : PREDICATES) {
+		if (StringUtil::CIEquals(info.name, name)) {
+			return params.size() == 2;
+		}
+	}
+	return false;
+}
+
 //! Decodes the statistics of an argument, including the GEOMETRY extent if the engine provides one
 ArgumentStatistics DecodeStats(const cxx::Stats &stats) {
 	ArgumentStatistics result;
@@ -524,6 +558,11 @@ void FunctionBuilder::Register(ExtensionLoader &loader, const char *name, Scalar
 		}
 		if (info.special_null_handling) {
 			fn.SetNullHandling(cxx::FunctionNullHandling::SPECIAL);
+		}
+		idx_t expand_argument;
+		if (IsOverlapPredicate(info, expand_argument)) {
+			// the probe-side scan is filtered by ST_Intersects_Extent(geom, the box around the build side)
+			fn.SetOverlapJoin("ST_Extent_Approx", expand_argument).SetOverlapJoinPushdown("ST_Intersects_Extent");
 		}
 		fn.SetUserData<ScalarVariantInfo>(std::move(info));
 		loader.GetExtension().Register(fn);

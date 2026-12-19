@@ -40,49 +40,49 @@ FROM
 query II
 EXPLAIN SELECT * FROM lhs JOIN rhs ON ST_Equals(lhs.geom, rhs.geom);
 ----
-physical_plan	<REGEX>:.*SPATIAL_JOIN.*Join Type: INNER.*
+physical_plan	<REGEX>:.*OVERLAP_JOIN.*Join Type: INNER.*
 
 query II
 EXPLAIN SELECT * FROM lhs JOIN rhs ON ST_Intersects(lhs.geom, rhs.geom);
 ----
-physical_plan	<REGEX>:.*SPATIAL_JOIN.*Join Type: INNER.*
+physical_plan	<REGEX>:.*OVERLAP_JOIN.*Join Type: INNER.*
 
 query II
 EXPLAIN SELECT * FROM lhs JOIN rhs ON ST_Touches(lhs.geom, rhs.geom);
 ----
-physical_plan	<REGEX>:.*SPATIAL_JOIN.*Join Type: INNER.*
+physical_plan	<REGEX>:.*OVERLAP_JOIN.*Join Type: INNER.*
 
 query II
 EXPLAIN SELECT * FROM lhs JOIN rhs ON ST_Crosses(lhs.geom, rhs.geom);
 ----
-physical_plan	<REGEX>:.*SPATIAL_JOIN.*Join Type: INNER.*
+physical_plan	<REGEX>:.*OVERLAP_JOIN.*Join Type: INNER.*
 
 query II
 EXPLAIN SELECT * FROM lhs JOIN rhs ON ST_Within(lhs.geom, rhs.geom);
 ----
-physical_plan	<REGEX>:.*SPATIAL_JOIN.*Join Type: INNER.*
+physical_plan	<REGEX>:.*OVERLAP_JOIN.*Join Type: INNER.*
 
 query II
 EXPLAIN SELECT * FROM lhs JOIN rhs ON ST_Contains(lhs.geom, rhs.geom);
 ----
-physical_plan	<REGEX>:.*SPATIAL_JOIN.*Join Type: INNER.*
+physical_plan	<REGEX>:.*OVERLAP_JOIN.*Join Type: INNER.*
 
 query II
 EXPLAIN SELECT * FROM lhs JOIN rhs ON ST_Overlaps(lhs.geom, rhs.geom);
 ----
-physical_plan	<REGEX>:.*SPATIAL_JOIN.*Join Type: INNER.*
+physical_plan	<REGEX>:.*OVERLAP_JOIN.*Join Type: INNER.*
 
 query II
 EXPLAIN SELECT * FROM lhs JOIN rhs ON ST_Covers(lhs.geom, rhs.geom);
 ----
-physical_plan	<REGEX>:.*SPATIAL_JOIN.*Join Type: INNER.*
+physical_plan	<REGEX>:.*OVERLAP_JOIN.*Join Type: INNER.*
 
 query II
 EXPLAIN SELECT * FROM lhs JOIN rhs ON ST_CoveredBy(lhs.geom, rhs.geom);
 ----
-physical_plan	<REGEX>:.*SPATIAL_JOIN.*Join Type: INNER.*
+physical_plan	<REGEX>:.*OVERLAP_JOIN.*Join Type: INNER.*
 
 query II
 EXPLAIN SELECT * FROM lhs JOIN rhs ON ST_ContainsProperly(lhs.geom, rhs.geom);
 ----
-physical_plan	<REGEX>:.*SPATIAL_JOIN.*Join Type: INNER.*
+physical_plan	<REGEX>:.*OVERLAP_JOIN.*Join Type: INNER.*
