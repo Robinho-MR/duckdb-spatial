@@ -6,6 +6,7 @@
 #include "spatial/util/math.hpp"
 
 #include <cmath>
+#include <cstring>
 
 namespace spatial {
 
@@ -230,6 +231,42 @@ RTreePointer ReadNode(RTree &tree, cxx::IndexReader &reader, idx_t max_count) {
 	return pointer;
 }
 
+//! Copies a node the R-tree stored before it moved to the C API, and the nodes under it. A node is a segment of the
+//! leaf allocator (0) or the branch allocator (1), laid out as an `RTreeNode`: a count, then the entries.
+RTreePointer ReadLegacyNode(RTree &tree, const cxx::LegacyIndexStorage &storage, const RTreePointer &pointer,
+                            idx_t max_count, idx_t depth) {
+	static constexpr idx_t LEAF_ALLOCATOR = 0;
+	static constexpr idx_t BRANCH_ALLOCATOR = 1;
+	// A tree of nodes of at least two entries holds no more than 2^64 rows in 64 levels
+	if (!pointer.IsPage() || depth > 64) {
+		throw IOException("RTree: the stored index is corrupt");
+	}
+	const auto segment = storage.GetSegment(pointer.IsLeafPage() ? LEAF_ALLOCATOR : BRANCH_ALLOCATOR, pointer.Get());
+	if (segment.size() < sizeof(RTreeNode)) {
+		throw IOException("RTree: the stored index is corrupt");
+	}
+	uint32_t count = 0;
+	std::memcpy(&count, segment.data(), sizeof(count));
+	if (count > max_count || sizeof(RTreeNode) + count * sizeof(RTreeEntry) > segment.size()) {
+		throw IOException("RTree: the stored index is corrupt");
+	}
+	std::vector<RTreeEntry> entries(count);
+	std::memcpy(static_cast<void *>(entries.data()), segment.data() + sizeof(RTreeNode), count * sizeof(RTreeEntry));
+
+	const auto result = tree.MakePage(pointer.GetType());
+	for (auto &entry : entries) {
+		if (pointer.IsLeafPage()) {
+			if (!entry.pointer.IsRowId()) {
+				throw IOException("RTree: the stored index is corrupt");
+			}
+		} else {
+			entry.pointer = ReadLegacyNode(tree, storage, entry.pointer, max_count, depth + 1);
+		}
+		tree.RefMutable(result).PushEntry(entry);
+	}
+	return result;
+}
+
 } // namespace
 
 //------------------------------------------------------------------------------
@@ -242,11 +279,32 @@ RTreeIndex::RTreeIndex(cxx::IndexType::CreateInput &input) {
 	if (input.GetKeyType(0).GetTypeId() != cxx::LogicalTypeId::GEOMETRY) {
 		throw BinderException("RTree indexes can only be created over GEOMETRY columns.");
 	}
+	if (auto storage = input.GetLegacyStorage()) {
+		RestoreLegacy(*storage, string(input.GetName()), ParseOptions(input));
+		return;
+	}
 	if (auto reader = input.GetReader()) {
 		Restore(*reader, string(input.GetName()));
 		return;
 	}
 	tree = make_uniq<RTree>(ParseOptions(input));
+}
+
+void RTreeIndex::RestoreLegacy(const cxx::LegacyIndexStorage &storage, const string &name, const RTreeConfig &config) {
+	if (storage.GetAllocatorCount() != 2) {
+		throw IOException("Cannot load RTree index \"" + name + "\": it was stored in an unknown layout");
+	}
+	tree = make_uniq<RTree>(config);
+	// The first segment of an allocator is at payload 0: only a root without a node type is no root
+	const auto stored_root = storage.GetRoot();
+	if (stored_root == 0) {
+		return;
+	}
+	RTreePointer root;
+	root.Set(stored_root);
+	root.SetMetadata(static_cast<uint8_t>(stored_root >> 56));
+	auto copy = ReadLegacyNode(*tree, storage, root, config.max_node_capacity, 0);
+	tree->SetRoot(RTreeEntry {copy, tree->Ref(copy).GetBounds()});
 }
 
 void RTreeIndex::Restore(cxx::IndexReader &reader, const string &name) {

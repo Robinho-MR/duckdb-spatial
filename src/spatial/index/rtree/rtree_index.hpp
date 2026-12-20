@@ -55,6 +55,8 @@ public:
 
 private:
 	void Restore(cxx::IndexReader &reader, const std::string &name);
+	//! Restores an index the R-tree stored before it moved to the C API, in two allocators: leaves, then branches
+	void RestoreLegacy(const cxx::LegacyIndexStorage &storage, const std::string &name, const RTreeConfig &config);
 
 private:
 	std::unique_ptr<RTree> tree;
