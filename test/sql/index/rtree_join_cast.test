@@ -1,0 +1,35 @@
+# name: test/sql/index/rtree_join_cast.test
+# description: A spatial join probing an indexed column under a cast that only drops its CRS uses the R-tree
+# group: [index]
+
+require spatial
+
+statement ok
+CREATE TABLE probe AS SELECT i AS id, ST_Point(i % 100, i // 100)::GEOMETRY('EPSG:4326') AS geom FROM range(10000) t(i);
+
+statement ok
+CREATE INDEX probe_idx ON probe USING RTREE (geom);
+
+statement ok
+CREATE TABLE build AS SELECT ST_Point(5, 5)::GEOMETRY('EPSG:4326') AS geom;
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM probe JOIN build ON ST_Intersects(probe.geom::GEOMETRY, build.geom::GEOMETRY);
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query II
+SELECT count(*), sum(id) FROM probe JOIN build ON ST_Intersects(probe.geom::GEOMETRY, build.geom::GEOMETRY);
+----
+1	505
+
+# A cast that changes the value is not looked through: the join is still right
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM probe JOIN build ON ST_Intersects(probe.geom::VARCHAR::GEOMETRY, build.geom::GEOMETRY);
+----
+analyzed_plan	<!REGEX>:.*Type: Index Scan.*
+
+query II
+SELECT count(*), sum(id) FROM probe JOIN build ON ST_Intersects(probe.geom::VARCHAR::GEOMETRY, build.geom::GEOMETRY);
+----
+1	505

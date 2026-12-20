@@ -26,9 +26,9 @@ statement ok
 SET rtree_index_scan_ratio = 1.0;
 
 query II
-EXPLAIN SELECT count(*) FROM t1 WHERE ST_Within(geom, ST_MakeEnvelope(-74.004936,40.725275,-73.982620,40.745046));
+EXPLAIN ANALYZE SELECT count(*) FROM t1 WHERE ST_Within(geom, ST_MakeEnvelope(-74.004936,40.725275,-73.982620,40.745046));
 ----
-physical_plan	<REGEX>:.*RTREE_INDEX_SCAN.*
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
 
 query I
 SELECT count(*) FROM t1 WHERE ST_Within(geom, ST_MakeEnvelope(-74.004936,40.725275,-73.982620,40.745046));

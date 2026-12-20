@@ -1,20 +1,13 @@
-#include "duckdb/common/vector/list_vector.hpp"
-#include "duckdb/common/vector/map_vector.hpp"
+#include "spatial/compat/compat_function.hpp"
 #include "spatial/modules/osm/osm_module.hpp"
 
-#include "duckdb/function/replacement_scan.hpp"
-#include "duckdb/main/database.hpp"
-#include "duckdb/parser/expression/constant_expression.hpp"
-#include "duckdb/parser/expression/function_expression.hpp"
-#include "duckdb/parser/tableref/table_function_ref.hpp"
-#include "duckdb/storage/buffer_manager.hpp"
 #include "protozero/pbf_reader.hpp"
 #include "spatial/spatial_types.hpp"
 #include "zlib.h"
 
 #include <spatial/util/function_builder.hpp>
 
-namespace duckdb {
+namespace spatial {
 
 namespace {
 //------------------------------------------------------------------------------
@@ -23,101 +16,82 @@ namespace {
 
 namespace pz = protozero;
 
-int32_t ReadInt32BigEndian(data_ptr_t ptr) {
-	return (ptr[0] << 24) | (ptr[1] << 16) | (ptr[2] << 8) | ptr[3];
+int32_t ReadInt32BigEndian(const_data_ptr_t ptr) {
+	return static_cast<int32_t>((static_cast<uint32_t>(ptr[0]) << 24) | (static_cast<uint32_t>(ptr[1]) << 16) |
+	                            (static_cast<uint32_t>(ptr[2]) << 8) | static_cast<uint32_t>(ptr[3]));
+}
+
+Vector &MapKeys(Vector &map) {
+	return StructVector::GetEntries(ListVector::GetChildMutable(map))[0];
+}
+
+Vector &MapValues(Vector &map) {
+	return StructVector::GetEntries(ListVector::GetChildMutable(map))[1];
 }
 
 //------------------------------------------------------------------------------
 // OSM Table Function
 //------------------------------------------------------------------------------
 
-struct BindData final : TableFunctionData {
+struct BindData {
 	string file_name;
 
 	explicit BindData(string file_name) : file_name(std::move(file_name)) {
 	}
 };
 
-unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &return_types,
-                              vector<Identifier> &names) {
+void Bind(cxx::TableFunction::BindInput &input) {
+	auto &factory = input.GetContext().GetFactory();
+	CurrentFactoryGuard guard(&factory);
 
-	// Create an enum type for all osm kinds
-	vector<string_t> enum_values = {"node", "way", "relation", "changeset"};
-	auto varchar_vector = Vector(LogicalType::VARCHAR, enum_values.size());
-	auto varchar_data = FlatVector::GetDataMutable<string_t>(varchar_vector);
-	for (idx_t i = 0; i < enum_values.size(); i++) {
-		auto str = enum_values[i];
-		varchar_data[i] = str.IsInlined() ? str : StringVector::AddString(varchar_vector, str);
-	}
+	const auto add_column = [&](const char *name, const LogicalType &type) {
+		input.AddResultColumn(name, type.ToCxx(factory));
+	};
 
-	// Set return types
-	return_types.push_back(LogicalType::ENUM("OSM_ENTITY_TYPE", varchar_vector, enum_values.size()));
-	names.push_back("kind");
-
-	return_types.push_back(LogicalType::BIGINT);
-	names.push_back("id");
-
-	return_types.push_back(LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR));
-	names.push_back("tags");
-
-	return_types.push_back(LogicalType::LIST(LogicalType::BIGINT));
-	names.push_back("refs");
-
-	return_types.push_back(LogicalType::DOUBLE);
-	names.push_back("lat");
-
-	return_types.push_back(LogicalType::DOUBLE);
-	names.push_back("lon");
-
-	return_types.push_back(LogicalType::LIST(LogicalType::VARCHAR));
-	names.push_back("ref_roles");
-
-	// Create an enum type for the member kind
-	vector<string_t> member_enum_values = {"node", "way", "relation"};
-	auto member_varchar_vector = Vector(LogicalType::VARCHAR, member_enum_values.size());
-	auto member_varchar_data = FlatVector::GetDataMutable<string_t>(member_varchar_vector);
-	for (idx_t i = 0; i < member_enum_values.size(); i++) {
-		auto str = member_enum_values[i];
-		member_varchar_data[i] = str.IsInlined() ? str : StringVector::AddString(member_varchar_vector, str);
-	}
-
-	return_types.push_back(
-	    LogicalType::LIST(LogicalType::ENUM("OSM_REF_TYPE", member_varchar_vector, member_enum_values.size())));
-	names.push_back("ref_types");
+	// An enum type for all osm kinds
+	add_column("kind", LogicalType::ENUM({"node", "way", "relation", "changeset"}));
+	add_column("id", LogicalType::BIGINT);
+	add_column("tags", LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR));
+	add_column("refs", LogicalType::LIST(LogicalType::BIGINT));
+	add_column("lat", LogicalType::DOUBLE);
+	add_column("lon", LogicalType::DOUBLE);
+	add_column("ref_roles", LogicalType::LIST(LogicalType::VARCHAR));
+	// An enum type for the member kind
+	add_column("ref_types", LogicalType::LIST(LogicalType::ENUM({"node", "way", "relation"})));
 
 	// Create bind data
-	auto file_name = StringValue::Get(input.inputs[0]);
-	auto result = make_uniq<BindData>(file_name);
-	return std::move(result);
+	const auto file_value = Value::FromCxx(input.GetConstantArgument(0));
+	if (file_value.IsNull()) {
+		throw InvalidInputException("ST_ReadOSM: the file name must not be NULL");
+	}
+	input.SetBindData<BindData>(StringValue::Get(file_value));
 }
 
 enum class FileBlockType { Header, Data };
 
 struct OsmBlob {
 	FileBlockType type;
-	AllocatedData data;
+	unique_ptr<data_t[]> data;
 	idx_t size;
 	idx_t blob_idx;
 
-	explicit OsmBlob(FileBlockType type, AllocatedData data, idx_t size, idx_t blob_idx)
+	explicit OsmBlob(FileBlockType type, unique_ptr<data_t[]> data, idx_t size, idx_t blob_idx)
 	    : type(type), data(std::move(data)), size(size), blob_idx(blob_idx) {
 	}
 };
 
 struct FileBlock {
-	FileBlockType type; // type of block
-	AllocatedData data; // raw or decompressed data
-	idx_t size;         // size of the data
-	idx_t block_idx;    // index of the block in the file
+	FileBlockType type;          // type of block
+	unique_ptr<data_t[]> data; // raw or decompressed data
+	idx_t size;                  // size of the data
+	idx_t block_idx;             // index of the block in the file
 
-	explicit FileBlock(FileBlockType type, AllocatedData data, idx_t size, idx_t block_idx)
+	explicit FileBlock(FileBlockType type, unique_ptr<data_t[]> data, idx_t size, idx_t block_idx)
 	    : type(type), data(std::move(data)), size(size), block_idx(block_idx) {
 	}
 };
 
-unique_ptr<FileBlock> DecompressBlob(ClientContext &context, OsmBlob &blob) {
-
-	auto &buffer_manager = BufferManager::GetBufferManager(context);
+unique_ptr<FileBlock> DecompressBlob(OsmBlob &blob) {
 	pz::pbf_reader reader(reinterpret_cast<const char *>(blob.data.get()), blob.size);
 
 	// TODO: For now we assume they are all zlib compressed
@@ -126,13 +100,16 @@ unique_ptr<FileBlock> DecompressBlob(ClientContext &context, OsmBlob &blob) {
 	reader.next(3);
 	auto view = reader.get_view();
 
-	auto uncompressed_handle = buffer_manager.GetBufferAllocator().Allocate(blob_uncompressed_size);
+	if (blob_uncompressed_size < 0) {
+		throw ParserException("Invalid uncompressed blob size");
+	}
+	auto uncompressed_handle = make_unsafe_uniq_array<data_t>(MaxValue<idx_t>(1, blob_uncompressed_size));
 	auto uncompressed_ptr = uncompressed_handle.get();
 
 	z_stream zstream = {};
-	zstream.avail_in = view.size();
+	zstream.avail_in = static_cast<uInt>(view.size());
 	zstream.next_in = (Bytef *)view.data();
-	zstream.avail_out = blob_uncompressed_size;
+	zstream.avail_out = static_cast<uInt>(blob_uncompressed_size);
 	zstream.next_out = (Bytef *)uncompressed_ptr;
 	auto ok = inflateInit(&zstream);
 	if (ok != Z_OK) {
@@ -140,39 +117,49 @@ unique_ptr<FileBlock> DecompressBlob(ClientContext &context, OsmBlob &blob) {
 	}
 	ok = inflate(&zstream, Z_FINISH);
 	if (ok != Z_STREAM_END) {
+		inflateEnd(&zstream);
 		throw ParserException("Failed to inflate zlib");
 	}
-	ok = inflateEnd(&zstream);
+	inflateEnd(&zstream);
 	// Cool, we have the uncompressed data
 
 	return make_uniq<FileBlock>(blob.type, std::move(uncompressed_handle), blob_uncompressed_size, blob.blob_idx);
-};
+}
 
-class GlobalState final : public GlobalTableFunctionState {
+class GlobalState {
 	mutex lock;
-	unique_ptr<FileHandle> handle;
+	cxx::FileHandle handle;
 	idx_t file_size;
 	idx_t offset;
 	bool done;
 	idx_t blob_index;
 	atomic<idx_t> bytes_read;
-	idx_t max_threads;
+
+	void ReadExact(data_ptr_t buffer, idx_t size) {
+		idx_t total = 0;
+		while (total < size) {
+			const auto n = handle.Read(buffer + total, size - total);
+			if (n == 0) {
+				throw ParserException("Unexpected end of file when reading OSM file");
+			}
+			total += n;
+		}
+		offset += size;
+	}
 
 public:
-	GlobalState(unique_ptr<FileHandle> handle, idx_t file_size, idx_t max_threads)
-	    : handle(std::move(handle)), file_size(file_size), offset(0), done(false), blob_index(0), bytes_read(0),
-	      max_threads(max_threads) {
+	GlobalState(cxx::FileHandle handle_p, idx_t file_size)
+	    : handle(std::move(handle_p)), file_size(file_size), offset(0), done(false), blob_index(0), bytes_read(0) {
 	}
 
 	double GetProgress() const {
-		return 100 * ((double)bytes_read / (double)file_size);
+		if (file_size == 0) {
+			return 1.0;
+		}
+		return static_cast<double>(bytes_read.load()) / static_cast<double>(file_size);
 	}
 
-	idx_t MaxThreads() const override {
-		return max_threads;
-	}
-
-	unique_ptr<OsmBlob> GetNextBlob(ClientContext &context) {
+	unique_ptr<OsmBlob> GetNextBlob() {
 		lock_guard<mutex> glock(lock);
 
 		if (done) {
@@ -183,29 +170,28 @@ public:
 			return nullptr;
 		}
 
-		auto &buffer_manager = BufferManager::GetBufferManager(context);
-
 		// The format is a repeating sequence of:
 		//    int4: length of the BlobHeader message in network byte order
 		//    serialized BlobHeader message
 		//    serialized Blob message (size is given in the header)
 
 		// Read the length of the BlobHeader
-		char header_length_be[4];
-		handle->Read(header_length_be, sizeof(int32_t), offset);
-		offset += sizeof(int32_t);
+		data_t header_length_be[4];
+		if (offset + sizeof(int32_t) > file_size) {
+			throw ParserException("Unexpected end of file when reading BlobHeader");
+		}
+		ReadExact(header_length_be, sizeof(int32_t));
 
-		const auto header_length = ReadInt32BigEndian(data_ptr_cast(header_length_be));
+		const auto header_length = ReadInt32BigEndian(header_length_be);
 
 		// Sanity check
-		if (offset + header_length > file_size) {
+		if (header_length < 0 || offset + static_cast<idx_t>(header_length) > file_size) {
 			throw ParserException("Unexpected end of file when reading BlobHeader");
 		}
 
 		// Read the BlobHeader
-		auto header_buffer = buffer_manager.GetBufferAllocator().Allocate(header_length);
-		handle->Read(header_buffer.get(), header_length, offset);
-		offset += header_length;
+		auto header_buffer = make_unsafe_uniq_array<data_t>(MaxValue<idx_t>(1, header_length));
+		ReadExact(header_buffer.get(), header_length);
 
 		pz::pbf_reader reader(char_ptr_cast(header_buffer.get()), header_length);
 
@@ -225,14 +211,13 @@ public:
 		auto blob_length = reader.get_int32(); // size of the next blob
 
 		// Sanity check
-		if (offset + blob_length > file_size) {
+		if (blob_length < 0 || offset + static_cast<idx_t>(blob_length) > file_size) {
 			throw ParserException("Unexpected end of file when reading Blob");
 		}
 
 		// Read the Blob
-		auto blob_buffer = buffer_manager.GetBufferAllocator().Allocate(blob_length);
-		handle->Read(blob_buffer.get(), blob_length, offset);
-		offset += blob_length;
+		auto blob_buffer = make_unsafe_uniq_array<data_t>(MaxValue<idx_t>(1, blob_length));
+		ReadExact(blob_buffer.get(), blob_length);
 
 		bytes_read = offset;
 
@@ -240,41 +225,54 @@ public:
 	}
 };
 
-unique_ptr<GlobalTableFunctionState> InitGlobal(ClientContext &context, TableFunctionInitInput &input) {
-	auto &bind_data = input.bind_data->Cast<BindData>();
+idx_t GetMaxThreads(cxx::Context &context) {
+	ClientContext client(&context);
+	Value threads;
+	if (client.TryGetCurrentSetting("threads", threads) && !threads.IsNull()) {
+		const auto count = threads.GetValue<int64_t>();
+		if (count > 0) {
+			return static_cast<idx_t>(count);
+		}
+	}
+	return 1;
+}
 
-	auto &fs = FileSystem::GetFileSystem(context);
-	auto file_name = bind_data.file_name;
+void InitGlobal(cxx::TableFunction::InitGlobalInput &input) {
+	auto &bind_data = input.GetBindData<BindData>();
+	auto &context = input.GetContext();
+	CurrentFactoryGuard guard(&context.GetFactory());
 
-	auto handle = fs.OpenFile(file_name, FileFlags::FILE_FLAGS_READ | FileLockType::READ_LOCK);
-	auto file_size = handle->GetFileSize();
+	auto fs = context.GetFileSystem();
+	// A shared lock keeps writers out while we read; it is advisory, a file system that cannot lock still opens
+	auto handle = fs.OpenFile(bind_data.file_name, {cxx::FileFlags::READ, cxx::FileFlags::SHARED_LOCK});
+	auto file_size = handle.Size();
 
-	auto max_threads = context.db->NumberOfThreads();
-
-	auto global_state = make_uniq<GlobalState>(std::move(handle), file_size, max_threads);
+	auto global_state = make_uniq<GlobalState>(std::move(handle), file_size);
 
 	// Read the first blob to get the header
-	auto blob = global_state->GetNextBlob(context);
-	if (blob->type != FileBlockType::Header) {
+	auto blob = global_state->GetNextBlob();
+	if (!blob || blob->type != FileBlockType::Header) {
 		throw ParserException("First blob in file is not a header");
 	}
 
-	return std::move(global_state);
+	input.SetMaxThreads(GetMaxThreads(context));
+	input.SetGlobalState<std::unique_ptr<GlobalState>>(std::move(global_state));
 }
 
-struct LocalState final : LocalTableFunctionState {
+struct LocalState {
 	unique_ptr<FileBlock> block;
+	//! The index of the block the rows of the last chunk came from
+	idx_t batch_index = 0;
 	vector<string> string_table;
 	int32_t granularity;
 	int64_t lat_offset;
 	int64_t lon_offset;
 
-	explicit LocalState(unique_ptr<FileBlock> block) : block(std::move(block)) {
-		Reset();
-	}
+	LocalState() = default;
 
-	void SetBlock(unique_ptr<FileBlock> block) {
-		this->block = std::move(block);
+	void SetBlock(unique_ptr<FileBlock> block_p) {
+		block = std::move(block_p);
+		batch_index = block->block_idx;
 		Reset();
 	}
 
@@ -427,8 +425,8 @@ struct LocalState final : LocalTableFunctionState {
 			tag_entry.offset = total_tags;
 			tag_entry.length = tag_count;
 
-			auto &key_vector = MapVector::GetKeys(output.data[2]);
-			auto &value_vector = MapVector::GetValues(output.data[2]);
+			auto &key_vector = MapKeys(output.data[2]);
+			auto &value_vector = MapValues(output.data[2]);
 
 			auto keys = key_iter.begin();
 			auto vals = val_iter.begin();
@@ -546,8 +544,8 @@ struct LocalState final : LocalTableFunctionState {
 			tag_entry.offset = total_tags;
 			tag_entry.length = tag_count;
 
-			auto &key_vector = MapVector::GetKeys(output.data[2]);
-			auto &value_vector = MapVector::GetValues(output.data[2]);
+			auto &key_vector = MapKeys(output.data[2]);
+			auto &value_vector = MapValues(output.data[2]);
 
 			auto keys = key_iter.begin();
 			auto vals = val_iter.begin();
@@ -635,8 +633,8 @@ struct LocalState final : LocalTableFunctionState {
 			tag_entry.offset = total_tags;
 			tag_entry.length = tag_count;
 
-			auto &key_vector = MapVector::GetKeys(output.data[2]);
-			auto &value_vector = MapVector::GetValues(output.data[2]);
+			auto &key_vector = MapKeys(output.data[2]);
+			auto &value_vector = MapValues(output.data[2]);
 
 			auto keys = key_iter.begin();
 			auto vals = val_iter.begin();
@@ -756,8 +754,8 @@ struct LocalState final : LocalTableFunctionState {
 					tag_entry.offset = total_tags;
 					tag_entry.length = tag_count;
 
-					auto &key_vector = MapVector::GetKeys(output.data[2]);
-					auto &value_vector = MapVector::GetValues(output.data[2]);
+					auto &key_vector = MapKeys(output.data[2]);
+					auto &value_vector = MapValues(output.data[2]);
 
 					idx_t t = entry.offset;
 					idx_t r = tag_entry.offset;
@@ -796,71 +794,72 @@ struct LocalState final : LocalTableFunctionState {
 	}
 };
 
-unique_ptr<LocalTableFunctionState> InitLocal(ExecutionContext &context, TableFunctionInitInput &input,
-                                              GlobalTableFunctionState *global_state) {
-	auto &global = global_state->Cast<GlobalState>();
-	const auto blob = global.GetNextBlob(context.client);
-	if (blob == nullptr) {
-		return nullptr;
-	}
-	auto block = DecompressBlob(context.client, *blob);
-
-	auto result = make_uniq<LocalState>(std::move(block));
-	return std::move(result);
+void InitLocal(cxx::TableFunction::InitLocalInput &input) {
+	input.SetLocalState<LocalState>();
 }
 
-void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
-	if (input.local_state == nullptr) {
-		return;
-	}
+void Execute(cxx::TableFunction::ExecInput &input) {
+	auto &context = input.GetContext();
+	CurrentFactoryGuard guard(&context.GetFactory());
+	auto &global_state = *input.GetGlobalState<std::unique_ptr<GlobalState>>();
+	auto &local_state = input.GetLocalState<LocalState>();
 
-	// auto &bind_data = (BindData &)*input.bind_data;
-	auto &global_state = input.global_state->Cast<GlobalState>();
-	auto &local_state = input.local_state->Cast<LocalState>();
+	DataChunk output;
+	output.InitializeOutput(input.GetOutputChunk());
 
 	idx_t row_id = 0;
-	idx_t capacity = STANDARD_VECTOR_SIZE;
+	const idx_t capacity = MinValue<idx_t>(output.GetCapacity(), STANDARD_VECTOR_SIZE);
 
 	while (row_id < capacity) {
-		bool done = local_state.TryRead(output, row_id, capacity);
-		if (done) {
-			auto next = global_state.GetNextBlob(context);
-			if (next.get() == nullptr) {
+		if (!local_state.block) {
+			// A chunk only holds rows of one block, so that its batch index puts it in order
+			if (row_id > 0) {
 				break;
 			}
-			auto next_block = DecompressBlob(context, *next);
-			local_state.SetBlock(std::move(next_block));
+			auto next = global_state.GetNextBlob();
+			if (!next) {
+				break;
+			}
+			context.InterruptCheck();
+			local_state.SetBlock(DecompressBlob(*next));
+		}
+		const bool done = local_state.TryRead(output, row_id, capacity);
+		if (done) {
+			local_state.block.reset();
 		}
 	}
 	output.SetCardinality(row_id);
+	output.FinalizeOutput();
 }
 
-double Progress(ClientContext &context, const FunctionData *bind_data, const GlobalTableFunctionState *global_state) {
-	const auto &state = global_state->Cast<GlobalState>();
-	return state.GetProgress();
+void Progress(cxx::TableFunction::ProgressInput &input) {
+	auto state = input.TryGetGlobalState<std::unique_ptr<GlobalState>>();
+	if (!state || !*state) {
+		return;
+	}
+	input.SetProgress((*state)->GetProgress());
 }
 
-OperatorPartitionData GetPartitionData(ClientContext &context, TableFunctionGetPartitionInput &input) {
-	if (input.partition_info.RequiresPartitionColumns()) {
+void GetPartitionData(cxx::TableFunction::PartitionDataInput &input) {
+	if (input.RequiresPartitionColumns()) {
 		throw InternalException("ST_ReadOSM::GetPartitionData: partition columns not supported");
 	}
-	auto &state = input.local_state->Cast<LocalState>();
-	return OperatorPartitionData(state.block->block_idx);
+	input.SetBatchIndex(input.GetLocalState<LocalState>().batch_index);
 }
 
-unique_ptr<TableRef> ReadOsmPBFReplacementScan(ClientContext &context, ReplacementScanInput &input,
-                                               optional_ptr<ReplacementScanData> data) {
-	auto &table_name = input.table_name;
+void ReadOsmPBFReplacementScan(cxx::ReplacementScan::Input &input) {
+	const auto name = input.GetName();
+	if (name.GetPartCount() != 1) {
+		return;
+	}
+	const string table_name(name.GetName());
 	// Check if the table name ends with .osm.pbf
 	if (!StringUtil::EndsWith(StringUtil::Lower(table_name), ".osm.pbf")) {
-		return nullptr;
+		return;
 	}
-
-	auto table_function = make_uniq<TableFunctionRef>();
-	vector<unique_ptr<ParsedExpression>> children;
-	children.push_back(ConstantExpression::FromValue(Value(table_name)));
-	table_function->function = make_uniq<FunctionExpression>("ST_ReadOSM", std::move(children));
-	return std::move(table_function);
+	auto &factory = input.GetContext().GetFactory();
+	input.SetFunctionName("ST_ReadOSM");
+	input.AddArgument(Value(table_name).ToCxx(factory));
 }
 
 //------------------------------------------------------------------------------
@@ -904,21 +903,31 @@ constexpr const char *DOC_EXAMPLE = R"(
 //  Register
 //------------------------------------------------------------------------------
 void RegisterOSMModule(ExtensionLoader &loader) {
-	TableFunction read("ST_ReadOSM", FunctionSignature().AddPositionalOnly("path", LogicalType::VARCHAR), Execute, Bind,
-	                   InitGlobal, InitLocal);
+	auto &factory = loader.GetFactory();
 
-	read.get_partition_data = GetPartitionData;
-	read.table_scan_progress = Progress;
+	auto read = cxx::TableFunction::Create(factory);
+	read.SetName("ST_ReadOSM");
+	read.WithSignature([&](cxx::FunctionSignature &sig) {
+		sig.AddParameter("path", LogicalType(LogicalType::VARCHAR).ToCxx(factory),
+		                 cxx::FunctionParameterKind::POSITIONAL_ONLY);
+	});
+	read.SetBindCallback(Bind);
+	read.SetInitGlobalCallback(InitGlobal);
+	read.SetInitLocalCallback(InitLocal);
+	read.SetExecCallback(Execute);
+	read.SetPartitionDataCallback(GetPartitionData);
+	read.SetProgressCallback(Progress);
 
-	loader.RegisterFunction(read);
+	auto docs = read.GetDocs();
+	docs.SetDescription(FunctionBuilder::RemoveIndentAndTrailingWhitespace(DOC_DESCRIPTION));
+	docs.AddExample("", FunctionBuilder::RemoveIndentAndTrailingWhitespace(DOC_EXAMPLE));
 
-	InsertionOrderPreservingMap<string> tags;
-	tags.insert("ext", "spatial");
-	FunctionBuilder::AddTableFunctionDocs(loader, "ST_ReadOSM", DOC_DESCRIPTION, DOC_EXAMPLE, tags);
+	loader.GetExtension().Register(read);
 
 	// Replacement scan
-	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
-	config.replacement_scans.emplace_back(ReadOsmPBFReplacementScan);
+	auto scan = cxx::ReplacementScan::Create(factory);
+	scan.SetCallback(ReadOsmPBFReplacementScan);
+	loader.GetExtension().Register(scan);
 }
 
-} // namespace duckdb
+} // namespace spatial

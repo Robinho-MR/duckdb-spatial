@@ -15,9 +15,9 @@ statement ok
 CREATE INDEX idx ON t USING RTREE (geom);
 
 query II
-EXPLAIN SELECT id FROM t WHERE ST_Intersects(geom, ST_MakeEnvelope(0, 0, 5, 5));
+EXPLAIN ANALYZE SELECT id FROM t WHERE ST_Intersects(geom, ST_MakeEnvelope(0, 0, 5, 5));
 ----
-physical_plan	<REGEX>:.*RTREE_INDEX_SCAN.*
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
 
 statement ok con1
 BEGIN TRANSACTION

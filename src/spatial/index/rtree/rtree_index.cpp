@@ -1,166 +1,168 @@
 #include "spatial/index/rtree/rtree_index.hpp"
 
-#include "duckdb/function/scalar/struct_utils.hpp"
-#include "duckdb/parser/column_list.hpp"
-#include "duckdb/planner/expression/bound_function_expression.hpp"
-#include "duckdb/common/serializer/binary_deserializer.hpp"
-#include "duckdb/common/serializer/binary_serializer.hpp"
-#include "duckdb/execution/index/fixed_size_allocator.hpp"
-#include "duckdb/storage/table/scan_state.hpp"
-#include "duckdb/main/database.hpp"
-#include "duckdb/transaction/duck_transaction.hpp"
-#include "duckdb/transaction/duck_transaction_manager.hpp"
-#include "spatial/spatial_types.hpp"
 #include "spatial/geometry/geometry_serialization.hpp"
-
-#include "spatial/index/rtree/rtree_module.hpp"
-#include "spatial/index/rtree/rtree_node.hpp"
 #include "spatial/index/rtree/rtree_scanner.hpp"
 #include "spatial/spatial_settings.hpp"
 #include "spatial/util/math.hpp"
 
-namespace duckdb {
+#include <cmath>
+#include <cstring>
+
+namespace spatial {
+
+namespace {
 
 //------------------------------------------------------------------------------
-// RTree Index Scan State
+// Configuration
 //------------------------------------------------------------------------------
-class RTreeIndexScanState final : public IndexScanState {
-public:
-	RTreeBounds query_bounds;
-	RTreeScanner scanner;
-};
+int64_t GetIntegerOption(const cxx::Value &value, const char *name) {
+	if (value.IsNull()) {
+		throw InvalidInputException(string("RTree: ") + name + " must be an integer");
+	}
+	return value.Get<int64_t>();
+}
 
-//------------------------------------------------------------------------------
-// RTree Configuration
-//------------------------------------------------------------------------------
-
-static RTreeConfig ParseOptions(const case_insensitive_map_t<Value> &options) {
+RTreeConfig ParseOptions(cxx::IndexType::CreateInput &input) {
 	RTreeConfig config = {};
 
-	const auto max_cap_param_search = options.find("max_node_capacity");
-	if (max_cap_param_search != options.end()) {
-		const auto val = max_cap_param_search->second.GetValue<int32_t>();
+	const auto max_capacity = input.GetOption("max_node_capacity");
+	if (max_capacity) {
+		const auto val = GetIntegerOption(*max_capacity, "max_node_capacity");
 		if (val < 4) {
 			throw InvalidInputException("RTree: max_node_capacity must be at least 4");
 		}
 		if (val > 255) {
 			throw InvalidInputException("RTree: max_node_capacity must be at most 255");
 		}
-		config.max_node_capacity = UnsafeNumericCast<idx_t>(val);
+		config.max_node_capacity = static_cast<idx_t>(val);
 	}
 
-	const auto min_cap_search = options.find("min_node_capacity");
-	if (min_cap_search != options.end()) {
-		const auto val = min_cap_search->second.GetValue<int32_t>();
+	const auto min_capacity = input.GetOption("min_node_capacity");
+	if (min_capacity) {
+		const auto val = GetIntegerOption(*min_capacity, "min_node_capacity");
 		if (val < 0) {
 			throw InvalidInputException("RTree: min_node_capacity must be at least 0");
 		}
-		if (val > config.max_node_capacity / 2) {
+		if (static_cast<idx_t>(val) > config.max_node_capacity / 2) {
 			throw InvalidInputException("RTree: min_node_capacity must be at most 'max_node_capacity / 2'");
 		}
-		config.min_node_capacity = UnsafeNumericCast<idx_t>(val);
-	} else {
-		// If no min capacity is set, set it to 40% of the max capacity
-		if (max_cap_param_search != options.end()) {
-			config.min_node_capacity = std::ceil(static_cast<double>(config.max_node_capacity) * 0.4);
-		}
+		config.min_node_capacity = static_cast<idx_t>(val);
+	} else if (max_capacity) {
+		// Without a min capacity, use 40% of the max capacity
+		config.min_node_capacity = static_cast<idx_t>(std::ceil(static_cast<double>(config.max_node_capacity) * 0.4));
 	}
-
 	return config;
 }
 
 //------------------------------------------------------------------------------
-// RTreeIndex Methods
+// Entries
 //------------------------------------------------------------------------------
 
-// Constructor
-RTreeIndex::RTreeIndex(const Identifier &name, IndexConstraintType index_constraint_type,
-                       const vector<column_t> &column_ids, TableIOManager &table_io_manager,
-                       const vector<unique_ptr<Expression>> &unbound_expressions, AttachedDatabase &db,
-                       const case_insensitive_map_t<Value> &options, const IndexStorageInfo &info,
-                       idx_t estimated_cardinality)
-    : BoundIndex(Identifier(name), TYPE_NAME, index_constraint_type, column_ids, table_io_manager, unbound_expressions,
-                 db) {
-
-	if (index_constraint_type != IndexConstraintType::NONE) {
-		throw NotImplementedException("RTree indexes do not support unique or primary key constraints");
+//! Converts geometries to index entries from the bounds in their WKB, skipping empty geometries
+template <class CALLBACK>
+void ForEachEntry(const cxx::DataChunk &keys, const cxx::Vector &row_ids, CALLBACK &&callback) {
+	const auto count = keys.GetRowCount();
+	if (count == 0) {
+		return;
 	}
+	auto geometries = keys.GetVector(0);
+	// Storage may hand out geometries in a shredded layout
+	geometries.Flatten();
+	const auto geom_view = geometries.GetView();
+	const auto geom_data = geom_view.Data<cxx::blob_t>();
+	const auto row_view = row_ids.GetView();
+	const auto row_data = row_view.Data<int64_t>();
 
-	// Create the configuration from the options
-	RTreeConfig config = ParseOptions(options);
-
-	// Create the RTree
-	auto &block_manager = table_io_manager.GetIndexBlockManager();
-
-	const auto max_alloc_size = block_manager.GetBlockSize() - sizeof(validity_t);
-	if (config.GetNodeByteSize() > max_alloc_size || config.GetLeafByteSize() > max_alloc_size) {
-		throw InvalidInputException("Cannot instantiate RTree index: The node and/or leaf capacity of RTree index '%s' "
-		                            "is too large to fit within the configured block size of this database",
-		                            name);
-	}
-
-	tree = make_uniq<RTree>(block_manager, config);
-
-	if (info.IsValid()) {
-		// This is an old index that needs to be loaded
-		// Initialize the allocators
-		tree->GetLeafAllocator().Init(info.allocator_infos[0]);
-		tree->GetNodeAllocator().Init(info.allocator_infos[1]);
-		// Set the root node and recalculate the bounds
-		tree->SetRoot(info.root);
-	}
-}
-
-unique_ptr<IndexScanState> RTreeIndex::InitializeScan(const RTreeBounds &query) const {
-	auto state = make_uniq<RTreeIndexScanState>();
-	state->query_bounds = query;
-	auto &root = tree->GetRoot();
-	if (root.pointer.Get() != 0 && state->query_bounds.Intersects(root.bounds)) {
-		state->scanner.Init(root);
-	}
-	return std::move(state);
-}
-
-idx_t RTreeIndex::Scan(IndexScanState &state, Vector &result) const {
-	auto &sstate = state.Cast<RTreeIndexScanState>();
-	const auto row_ids = FlatVector::GetDataMutable<row_t>(result);
-
-	idx_t output_idx = 0;
-	sstate.scanner.Scan(*tree, [&](const RTreeEntry &entry, const idx_t &) {
-		// Does this entry intersect with the query bounds?
-		if (!sstate.query_bounds.Intersects(entry.bounds)) {
-			// No, skip it
-			return RTreeScanResult::SKIP;
+	for (idx_t i = 0; i < count; i++) {
+		if (!geom_view.IsValid(i) || !row_view.IsValid(i)) {
+			continue;
 		}
-		// Is this a row id?
-		if (entry.pointer.IsRowId()) {
-			row_ids[output_idx++] = entry.pointer.GetRowId();
-			// Have we filled the result vector?
-			if (output_idx == STANDARD_VECTOR_SIZE) {
-				return RTreeScanResult::YIELD;
+		const auto &blob = geom_data[geom_view.SelAt(i)];
+		RTreeBounds box;
+		if (!Serde::TryGetBounds(string_t(blob.data(), blob.size()), box)) {
+			continue;
+		}
+		callback(RTreeEntry {RTree::MakeRowId(row_data[row_view.SelAt(i)]), box});
+	}
+}
+
+//------------------------------------------------------------------------------
+// Scan
+//------------------------------------------------------------------------------
+class RTreeIndexScan final : public cxx::IndexScan {
+public:
+	RTreeIndexScan(const RTree &tree_p, const RTreeBounds &query_p) : tree(tree_p), query(query_p) {
+		auto &root = tree.GetRoot();
+		if (root.pointer.IsSet() && query.Intersects(root.bounds)) {
+			scanner.Init(root);
+		}
+	}
+
+	auto Scan(int64_t *row_ids, idx_t capacity) -> idx_t override {
+		idx_t output_idx = 0;
+		scanner.Scan(tree, [&](const RTreeEntry &entry, const idx_t &) {
+			if (!query.Intersects(entry.bounds)) {
+				return RTreeScanResult::SKIP;
 			}
-		}
-		// Continue scanning
-		return RTreeScanResult::CONTINUE;
-	});
-	return output_idx;
+			if (entry.pointer.IsRowId()) {
+				row_ids[output_idx++] = entry.pointer.GetRowId();
+				if (output_idx == capacity) {
+					return RTreeScanResult::YIELD;
+				}
+			}
+			return RTreeScanResult::CONTINUE;
+		});
+		return output_idx;
+	}
+
+private:
+	const RTree &tree;
+	const RTreeBounds query;
+	RTreeScanner scanner;
+};
+
+//! The bounds a row has to intersect to satisfy a scan key. False when the key does not narrow the scan.
+bool TryGetKeyBounds(const cxx::IndexScanKey &key, RTreeBounds &bounds) {
+	if (key.key_index != 0 || key.arguments.empty()) {
+		return false;
+	}
+	auto &geometry = key.arguments[0];
+	if (geometry.IsNull() || geometry.GetLogicalType().GetTypeId() != cxx::LogicalTypeId::GEOMETRY) {
+		return false;
+	}
+	const auto wkb = geometry.GetGeometry().wkb;
+	if (!Serde::TryGetBounds(string_t(wkb.data(), static_cast<uint32_t>(wkb.size())), bounds)) {
+		// An empty geometry
+		return false;
+	}
+	if (key.strategy_id == RTreeIndex::STRATEGY_INTERSECTS) {
+		return key.arguments.size() == 1;
+	}
+	if (key.strategy_id != RTreeIndex::STRATEGY_DWITHIN || key.arguments.size() != 2 || key.arguments[1].IsNull()) {
+		return false;
+	}
+	const auto distance = key.arguments[1].Get<double>();
+	if (!(distance >= 0)) {
+		// A negative or NaN distance never matches
+		return false;
+	}
+	const auto f_distance = MathUtil::DoubleToFloatUp(distance);
+	bounds.min.x -= f_distance;
+	bounds.min.y -= f_distance;
+	bounds.max.x += f_distance;
+	bounds.max.y += f_distance;
+	return true;
 }
 
-//! Estimate the fraction of indexed rows whose bounds intersect the query, by descending the top levels of the R-tree
-//! and partition each node's weight equally over its children. Node capacities are bounded (min/max capacity), so
-//! same-level subtrees hold roughly equal row counts, which makes this a much better estimate on spatially skewed data
-//! After the node budget is exhausted, remaining partial overlaps fall back to a fractional area estimate.
-static double EstimateOverlap(const RTree &tree, const RTreeEntry &entry, const RTreeBounds &query,
-                              idx_t &node_budget) {
+//! Estimates the fraction of the rows below an entry that intersect the query. Partial overlaps descend into the node,
+//! within a budget of nodes, and fall back to the overlapping area after that.
+double EstimateOverlap(const RTree &tree, const RTreeEntry &entry, const RTreeBounds &query, idx_t &node_budget) {
 	if (!query.Intersects(entry.bounds)) {
-		// Disjoint: nothing below this entry can match
 		return 0.0;
 	}
 	if (query.Contains(entry.bounds)) {
-		// Fully contained: everything below this entry matches
 		return 1.0;
 	}
-	// Partial overlap: refine by descending into the node, while we still have budget
 	if (entry.pointer.IsPage() && node_budget != 0) {
 		node_budget--;
 		auto &node = tree.Ref(entry.pointer);
@@ -172,264 +174,268 @@ static double EstimateOverlap(const RTree &tree, const RTreeEntry &entry, const 
 		for (idx_t i = 0; i < count; i++) {
 			sum += EstimateOverlap(tree, node.begin()[i], query, node_budget);
 		}
-		// Each child holds roughly an equal share of this subtree's rows
+		// Node capacities are bounded, so each child holds about an equal share of the rows
 		return sum / static_cast<double>(count);
 	}
-	// Budget exhausted (or this is a row id): fall back to the fractional bounding-box overlap
 	const auto area = entry.bounds.Area();
 	if (area <= 0) {
-		// Degenerate bounds (e.g. a point): it intersects the query, so count it fully
+		// Degenerate bounds, e.g. a point, that intersect the query
 		return 1.0;
 	}
 	return static_cast<double>(entry.bounds.OverlapArea(query)) / static_cast<double>(area);
 }
 
-double RTreeIndex::EstimateSelectivity(const RTreeBounds &query) const {
-	// Bounds the number of nodes the estimate may visit.
-	// Only nodes *partially* overlapping the query consume budget (disjoint and contained subtrees resolve immediately)
-	// so this covers the query boundary of trees far larger than 256 nodes.
-	// With the min node capacity of 50, two fully descended levels resolve to ~1/(50*50) = 0.04% of the indexed rows,
-	// far below the default 7.5% rtree_index_scan_ratio threshold the estimate is compared to.
-	static constexpr idx_t ESTIMATE_NODE_BUDGET = 256;
+//------------------------------------------------------------------------------
+// Storage
+//------------------------------------------------------------------------------
+void WriteNode(const RTree &tree, const RTreePointer &pointer, cxx::IndexWriter &writer) {
+	auto &node = tree.Ref(pointer);
+	writer.Write<uint8_t>(static_cast<uint8_t>(pointer.GetType()));
+	writer.Write<uint32_t>(static_cast<uint32_t>(node.GetCount()));
+	if (pointer.IsLeafPage()) {
+		// Bounds and row ids, in one piece
+		writer.Write(node.begin(), node.GetCount() * sizeof(RTreeEntry));
+		return;
+	}
+	for (auto &entry : node) {
+		writer.Write(&entry.bounds, sizeof(RTreeBounds));
+		WriteNode(tree, entry.pointer, writer);
+	}
+}
 
+RTreePointer ReadNode(RTree &tree, cxx::IndexReader &reader, idx_t max_count) {
+	const auto type = static_cast<RTreeNodeType>(reader.Read<uint8_t>());
+	const auto count = reader.Read<uint32_t>();
+	if ((type != RTreeNodeType::LEAF_PAGE && type != RTreeNodeType::BRANCH_PAGE) || count > max_count) {
+		throw IOException("RTree: the stored index is corrupt");
+	}
+	auto pointer = tree.MakePage(type);
+	auto &node = tree.RefMutable(pointer);
+	if (type == RTreeNodeType::LEAF_PAGE) {
+		std::vector<RTreeEntry> entries(count);
+		reader.ReadExact(entries.data(), count * sizeof(RTreeEntry));
+		for (auto &entry : entries) {
+			if (!entry.pointer.IsRowId()) {
+				throw IOException("RTree: the stored index is corrupt");
+			}
+			node.PushEntry(entry);
+		}
+		return pointer;
+	}
+	for (idx_t i = 0; i < count; i++) {
+		RTreeEntry entry;
+		reader.ReadExact(&entry.bounds, sizeof(RTreeBounds));
+		entry.pointer = ReadNode(tree, reader, max_count);
+		node.PushEntry(entry);
+	}
+	return pointer;
+}
+
+//! Copies a node the R-tree stored before it moved to the C API, and the nodes under it. A node is a segment of the
+//! leaf allocator (0) or the branch allocator (1), laid out as an `RTreeNode`: a count, then the entries.
+RTreePointer ReadLegacyNode(RTree &tree, const cxx::LegacyIndexStorage &storage, const RTreePointer &pointer,
+                            idx_t max_count, idx_t depth) {
+	static constexpr idx_t LEAF_ALLOCATOR = 0;
+	static constexpr idx_t BRANCH_ALLOCATOR = 1;
+	// A tree of nodes of at least two entries holds no more than 2^64 rows in 64 levels
+	if (!pointer.IsPage() || depth > 64) {
+		throw IOException("RTree: the stored index is corrupt");
+	}
+	const auto segment = storage.GetSegment(pointer.IsLeafPage() ? LEAF_ALLOCATOR : BRANCH_ALLOCATOR, pointer.Get());
+	if (segment.size() < sizeof(RTreeNode)) {
+		throw IOException("RTree: the stored index is corrupt");
+	}
+	uint32_t count = 0;
+	std::memcpy(&count, segment.data(), sizeof(count));
+	if (count > max_count || sizeof(RTreeNode) + count * sizeof(RTreeEntry) > segment.size()) {
+		throw IOException("RTree: the stored index is corrupt");
+	}
+	std::vector<RTreeEntry> entries(count);
+	std::memcpy(static_cast<void *>(entries.data()), segment.data() + sizeof(RTreeNode), count * sizeof(RTreeEntry));
+
+	const auto result = tree.MakePage(pointer.GetType());
+	for (auto &entry : entries) {
+		if (pointer.IsLeafPage()) {
+			if (!entry.pointer.IsRowId()) {
+				throw IOException("RTree: the stored index is corrupt");
+			}
+		} else {
+			entry.pointer = ReadLegacyNode(tree, storage, entry.pointer, max_count, depth + 1);
+		}
+		tree.RefMutable(result).PushEntry(entry);
+	}
+	return result;
+}
+
+} // namespace
+
+//------------------------------------------------------------------------------
+// RTreeIndex
+//------------------------------------------------------------------------------
+RTreeIndex::RTreeIndex(cxx::IndexType::CreateInput &input) {
+	if (input.GetKeyCount() != 1) {
+		throw BinderException("RTree indexes can only be created over a single column.");
+	}
+	if (input.GetKeyType(0).GetTypeId() != cxx::LogicalTypeId::GEOMETRY) {
+		throw BinderException("RTree indexes can only be created over GEOMETRY columns.");
+	}
+	if (auto storage = input.GetLegacyStorage()) {
+		RestoreLegacy(*storage, string(input.GetName()), ParseOptions(input));
+		return;
+	}
+	if (auto reader = input.GetReader()) {
+		Restore(*reader, string(input.GetName()));
+		return;
+	}
+	tree = make_uniq<RTree>(ParseOptions(input));
+}
+
+void RTreeIndex::RestoreLegacy(const cxx::LegacyIndexStorage &storage, const string &name, const RTreeConfig &config) {
+	if (storage.GetAllocatorCount() != 2) {
+		throw IOException("Cannot load RTree index \"" + name + "\": it was stored in an unknown layout");
+	}
+	tree = make_uniq<RTree>(config);
+	// The first segment of an allocator is at payload 0: only a root without a node type is no root
+	const auto stored_root = storage.GetRoot();
+	if (stored_root == 0) {
+		return;
+	}
+	RTreePointer root;
+	root.Set(stored_root);
+	root.SetMetadata(static_cast<uint8_t>(stored_root >> 56));
+	auto copy = ReadLegacyNode(*tree, storage, root, config.max_node_capacity, 0);
+	tree->SetRoot(RTreeEntry {copy, tree->Ref(copy).GetBounds()});
+}
+
+void RTreeIndex::Restore(cxx::IndexReader &reader, const string &name) {
+	if (reader.ReadHeader() != FORMAT_VERSION) {
+		throw IOException("Cannot load RTree index \"" + name + "\": it was stored in an unknown format version");
+	}
+	RTreeConfig config;
+	config.max_node_capacity = reader.Read<uint32_t>();
+	config.min_node_capacity = reader.Read<uint32_t>();
+	if (config.max_node_capacity < 4 || config.max_node_capacity > 255 ||
+	    config.min_node_capacity > config.max_node_capacity / 2) {
+		throw IOException("Cannot load RTree index \"" + name + "\": the stored index is corrupt");
+	}
+	tree = make_uniq<RTree>(config);
+	if (reader.Read<uint8_t>() == 0) {
+		return;
+	}
+	auto root = ReadNode(*tree, reader, config.max_node_capacity);
+	tree->SetRoot(RTreeEntry {root, tree->Ref(root).GetBounds()});
+}
+
+auto RTreeIndex::Serialize(cxx::IndexWriter &writer) const -> void {
+	writer.WriteHeader(FORMAT_VERSION);
+	auto &config = tree->GetConfig();
+	writer.Write<uint32_t>(static_cast<uint32_t>(config.max_node_capacity));
+	writer.Write<uint32_t>(static_cast<uint32_t>(config.min_node_capacity));
+	auto &root = tree->GetRoot();
+	writer.Write<uint8_t>(root.pointer.IsSet() ? 1 : 0);
+	if (root.pointer.IsSet()) {
+		WriteNode(*tree, root.pointer, writer);
+	}
+}
+
+auto RTreeIndex::Append(const cxx::DataChunk &keys, const cxx::Vector &row_ids) -> void {
+	ForEachEntry(keys, row_ids, [&](const RTreeEntry &entry) { tree->Insert(entry); });
+}
+
+auto RTreeIndex::Delete(const cxx::DataChunk &keys, const cxx::Vector &row_ids) -> void {
+	ForEachEntry(keys, row_ids, [&](const RTreeEntry &entry) { tree->Delete(entry); });
+}
+
+auto RTreeIndex::Clear() -> void {
+	tree->Reset();
+	build_entries.clear();
+}
+
+auto RTreeIndex::GetInMemorySize() const -> idx_t {
+	return tree->GetInMemorySize() + build_entries.capacity() * sizeof(RTreeEntry);
+}
+
+auto RTreeIndex::InitLocal(cxx::IndexBuildInput &) -> std::unique_ptr<RTreeBuildLocal> {
+	return make_uniq<RTreeBuildLocal>();
+}
+
+auto RTreeIndex::Sink(RTreeBuildLocal &local, const cxx::DataChunk &keys, const cxx::Vector &row_ids,
+                      cxx::IndexBuildInput &) -> void {
+	ForEachEntry(keys, row_ids, [&](const RTreeEntry &entry) { local.entries.push_back(entry); });
+}
+
+auto RTreeIndex::Combine(RTreeBuildLocal &local, cxx::IndexBuildInput &) -> void {
+	if (build_entries.empty()) {
+		build_entries = std::move(local.entries);
+		return;
+	}
+	build_entries.insert(build_entries.end(), local.entries.begin(), local.entries.end());
+	local.entries = {};
+}
+
+auto RTreeIndex::Finalize(cxx::IndexBuildInput &) -> void {
+	tree->BulkLoad(build_entries);
+	build_entries = {};
+}
+
+double RTreeIndex::EstimateSelectivity(const RTreeBounds &query) const {
+	// Only partially overlapping nodes use up the budget, so this covers the query boundary of large trees
+	static constexpr idx_t ESTIMATE_NODE_BUDGET = 256;
 	idx_t node_budget = ESTIMATE_NODE_BUDGET;
 	return EstimateOverlap(*tree, tree->GetRoot(), query, node_budget);
 }
 
-idx_t RTreeIndex::MaxIndexScanRows(ClientContext &context, idx_t total_rows) {
-	const auto max_ratio = SpatialSettings::RTreeIndexScanRatio(context);
-	const auto min_rows = SpatialSettings::RTreeIndexScanMinRows(context);
-	// Below the ratio threshold, or small enough in absolute terms that the plan choice does not matter
-	return MaxValue<idx_t>(LossyNumericCast<idx_t>(max_ratio * static_cast<double>(total_rows)), min_rows);
-}
-
-bool RTreeIndex::ShouldUseIndexScan(ClientContext &context, const RTreeBounds &query, idx_t total_rows) const {
-	const auto estimated_rows = EstimateSelectivity(query) * static_cast<double>(total_rows);
-	return estimated_rows <= static_cast<double>(MaxIndexScanRows(context, total_rows));
-}
-
-bool RTreeIndex::MayMissVisibleRows(const DuckTransaction &transaction) const {
-	if (!has_deletes) {
-		return false;
-	}
-	// Start and commit timestamps are drawn from the same counter, and commits are serialized
-	const auto last_commit = DuckTransactionManager::Get(db).GetLastCommit();
-	if (last_commit == last_commit_before_delete) {
-		// The commit that performed the latest delete is still in progress, and started after this transaction
-		return true;
-	}
-	// Something committed after this transaction started, which may have deleted rows this transaction still sees
-	return last_commit > transaction.start_time;
-}
-
-//! Collect the struct field path that an index expression extracts from the indexed column (empty for a plain column)
-static bool TryGetStructExtractPath(const Expression &expr, vector<idx_t> &path) {
-	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-		return true;
-	}
-	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
-		return false;
-	}
-	// The same struct extract functions that the scan can push down
-	auto &func = expr.Cast<BoundFunctionExpression>();
-	const auto &name = func.Function().GetName();
-	if (name != "struct_extract" && name != "struct_extract_at" && name != "array_extract") {
-		return false;
-	}
-	if (!func.BindInfo() || func.GetChildren().empty() ||
-	    func.GetChildren()[0]->GetReturnType().id() != LogicalTypeId::STRUCT) {
-		return false;
-	}
-	if (!TryGetStructExtractPath(*func.GetChildren()[0], path)) {
-		return false;
-	}
-	path.push_back(func.BindInfo()->Cast<StructExtractBindData>().index);
-	return true;
-}
-
-bool RTreeIndex::IsIndexedColumn(const ColumnList &columns, const ColumnIndex &column_index) const {
-	auto &indexed_columns = GetColumnIds();
-	if (indexed_columns.size() != 1 || unbound_expressions.size() != 1) {
-		return false;
-	}
-	if (column_index.IsVirtualColumn()) {
-		return false;
-	}
-	const auto indexed_column = columns.GetColumn(PhysicalIndex(indexed_columns[0])).Logical().index;
-	if (column_index.GetPrimaryIndex() != indexed_column) {
-		return false;
-	}
-
-	auto &index_expr = *unbound_expressions[0];
-	vector<idx_t> index_path;
-	if (!TryGetStructExtractPath(index_expr, index_path)) {
-		return false;
-	}
-
-	// Collect the struct field path extracted by the scan (if any)
-	vector<idx_t> scan_path;
-	reference<const ColumnIndex> current = column_index;
-	while (current.get().IsPushdownExtract()) {
-		current = current.get().GetChildIndex(0);
-		if (!current.get().HasPrimaryIndex()) {
-			return false;
-		}
-		scan_path.push_back(current.get().GetPrimaryIndex());
-	}
-
-	// Either both the index and the scan refer to the whole column, or the scan extracts the indexed field
-	// (in which case it must not have pushed down a cast either)
-	if (index_path != scan_path) {
-		return false;
-	}
-	return scan_path.empty() || column_index.GetScanType() == index_expr.GetReturnType();
-}
-
-void RTreeIndex::ResetStorage(IndexLock &index_lock) {
-	// TODO: Maybe we can drop these much earlier?
-	tree->Reset();
-}
-
-//! Converts geometries to index entries from their cached bounds, as ST_Extent_Approx does, skipping NULL and empty
-//! geometries. Looking up and binding ST_Extent_Approx needs a ClientContext, which the index outlives.
-template <class CALLBACK = std::function<void(const RTreeEntry &)>>
-static void ConvertToEntries(Vector &geom_vec, Vector &rowid_vec, idx_t count, CALLBACK &&callback) {
-	UnifiedVectorFormat geom_format;
-	geom_vec.ToUnifiedFormat(geom_format);
-	const auto geom_data = UnifiedVectorFormat::GetData<string_t>(geom_format);
-
-	// The row ids are not necessarily flat (e.g. when replaying appends and deletes from the WAL)
-	const auto row_ids = rowid_vec.Values<row_t>();
-
-	for (idx_t i = 0; i < count; i++) {
-		const auto row_entry = row_ids[i];
-		const auto geom_idx = geom_format.sel->get_index(i);
-
-		Box2D<float> box;
-		if (!row_entry.IsValid() || !geom_format.validity.RowIsValid(geom_idx) ||
-		    !Serde::TryGetBounds(geom_data[geom_idx], box)) {
+auto RTreeIndex::InitScan(cxx::IndexScanInit &init) const -> std::unique_ptr<cxx::IndexScan> {
+	// Every key narrows down the rows: scan the intersection of their bounds
+	bool has_query = false;
+	RTreeBounds query;
+	for (auto &key : init.GetScanKeys()) {
+		RTreeBounds bounds;
+		if (!TryGetKeyBounds(key, bounds)) {
 			continue;
 		}
-
-		RTreeEntry new_entry = {RTree::MakeRowId(row_entry.GetValue()), box};
-
-		// Invoke the callback with the new entry
-		callback(new_entry);
+		if (!has_query) {
+			query = bounds;
+			has_query = true;
+			continue;
+		}
+		query.min.x = MaxValue(query.min.x, bounds.min.x);
+		query.min.y = MaxValue(query.min.y, bounds.min.y);
+		query.max.x = MinValue(query.max.x, bounds.max.x);
+		query.max.y = MinValue(query.max.y, bounds.max.y);
 	}
+	if (!has_query) {
+		return nullptr;
+	}
+
+	// Fetching rows by row id only beats a table scan for a selective query
+	ClientContext context(&init.GetContext());
+	const auto total_rows = init.GetTableRowCount();
+	const auto max_ratio = SpatialSettings::RTreeIndexScanRatio(context);
+	const auto min_rows = SpatialSettings::RTreeIndexScanMinRows(context);
+	const auto max_rows = MaxValue<double>(max_ratio * static_cast<double>(total_rows), static_cast<double>(min_rows));
+	const auto estimated_rows = EstimateSelectivity(query) * static_cast<double>(total_rows);
+	if (estimated_rows > max_rows) {
+		return nullptr;
+	}
+	return make_uniq<RTreeIndexScan>(*tree, query);
 }
 
-ErrorData RTreeIndex::Insert(IndexLock &lock, DataChunk &input, Vector &row_vec) {
-	ConvertToEntries(input.data[0], row_vec, input.size(), [&](const RTreeEntry &entry) { tree->Insert(entry); });
-
-	return ErrorData {};
+void RTreeIndex::Register(ExtensionLoader &loader) {
+	auto index_type = cxx::IndexType::Create<RTreeIndex>(loader.GetFactory(), TYPE_NAME);
+	// Each implies that the bounding boxes of its arguments intersect; the key may be either argument
+	static constexpr const char *PREDICATES[] = {
+	    "ST_Equals",   "ST_Intersects", "ST_Touches",   "ST_Crosses",          "ST_Within", "ST_Contains",
+	    "ST_Overlaps", "ST_Covers",     "ST_CoveredBy", "ST_ContainsProperly", "&&",        "ST_Intersects_Extent"};
+	for (auto name : PREDICATES) {
+		for (idx_t key_argument = 0; key_argument < 2; key_argument++) {
+			index_type.AddFilterStrategy(STRATEGY_INTERSECTS, name).SetKeyArgument(key_argument);
+		}
+	}
+	for (idx_t key_argument = 0; key_argument < 2; key_argument++) {
+		index_type.AddFilterStrategy(STRATEGY_DWITHIN, "ST_DWithin").SetKeyArgument(key_argument);
+	}
+	loader.GetExtension().Register(index_type);
 }
 
-ErrorData RTreeIndex::Append(IndexLock &lock, DataChunk &appended_data, Vector &row_identifiers) {
-	DataChunk expr_chunk;
-	expr_chunk.Initialize(Allocator::DefaultAllocator(), logical_types);
-	ExecuteExpressions(appended_data, expr_chunk);
-	return Insert(lock, expr_chunk, row_identifiers);
-}
-
-void RTreeIndex::Delete(IndexLock &lock, DataChunk &input, Vector &row_vec) {
-	DataChunk expr_chunk;
-	expr_chunk.Initialize(Allocator::DefaultAllocator(), logical_types);
-	ExecuteExpressions(input, expr_chunk);
-
-	ConvertToEntries(expr_chunk.data[0], row_vec, input.size(), [&](const RTreeEntry &entry) { tree->Delete(entry); });
-
-	// Deletes are applied while their commit is in progress, i.e. before it is published as the last commit
-	has_deletes = true;
-	last_commit_before_delete = DuckTransactionManager::Get(db).GetLastCommit();
-}
-
-IndexStorageInfo RTreeIndex::SerializeToDisk(QueryContext context, const case_insensitive_map_t<Value> &options) {
-
-	IndexStorageInfo info;
-	info.name = name;
-	info.root = tree->GetRoot().pointer.Get();
-
-	auto &leaf_allocator = tree->GetLeafAllocator();
-	auto &node_allocator = tree->GetNodeAllocator();
-
-	leaf_allocator.RemoveEmptyBuffers();
-	node_allocator.RemoveEmptyBuffers();
-
-	// Use the partial block manager to serialize allocator data.
-	auto &block_manager = table_io_manager.GetIndexBlockManager();
-	PartialBlockManager partial_block_manager(context, block_manager, PartialBlockType::FULL_CHECKPOINT);
-	leaf_allocator.SerializeBuffers(partial_block_manager);
-	node_allocator.SerializeBuffers(partial_block_manager);
-	partial_block_manager.FlushPartialBlocks();
-
-	info.allocator_infos.push_back(leaf_allocator.GetInfo());
-	info.allocator_infos.push_back(node_allocator.GetInfo());
-
-	return info;
-}
-
-IndexStorageInfo RTreeIndex::SerializeToWAL(const case_insensitive_map_t<Value> &options) {
-
-	IndexStorageInfo info;
-	info.name = name;
-	info.root = tree->GetRoot().pointer.Get();
-
-	auto &leaf_allocator = tree->GetLeafAllocator();
-	auto &node_allocator = tree->GetNodeAllocator();
-
-	leaf_allocator.RemoveEmptyBuffers();
-	node_allocator.RemoveEmptyBuffers();
-
-	info.buffers.push_back(leaf_allocator.InitSerializationToWAL());
-	info.buffers.push_back(node_allocator.InitSerializationToWAL());
-
-	info.allocator_infos.push_back(leaf_allocator.GetInfo());
-	info.allocator_infos.push_back(node_allocator.GetInfo());
-
-	return info;
-}
-
-idx_t RTreeIndex::GetInMemorySize(IndexLock &state) const {
-	const auto &leaf_alloc = tree->GetLeafAllocator();
-	const auto &node_alloc = tree->GetNodeAllocator();
-	return leaf_alloc.GetInMemorySize() + node_alloc.GetInMemorySize();
-}
-
-bool RTreeIndex::MergeIndexes(IndexLock &state, BoundIndex &other_index) {
-	throw NotImplementedException("RTreeIndex::MergeIndexes() not implemented");
-}
-
-void RTreeIndex::Vacuum(IndexLock &state) {
-}
-
-void RTreeIndex::Verify(IndexLock &l) {
-	throw NotImplementedException("RTreeIndex::Verify() not implemented");
-}
-
-string RTreeIndex::ToString(IndexLock &l, bool display_ascii) {
-	throw NotImplementedException("RTreeIndex::ToString() not implemented");
-}
-
-void RTreeIndex::VerifyAllocations(IndexLock &state) {
-}
-
-void RTreeIndex::VerifyBuffers(IndexLock &l) {
-}
-
-//------------------------------------------------------------------------------
-// Register Index Type
-//------------------------------------------------------------------------------
-void RTreeModule::RegisterIndex(ExtensionLoader &loader) {
-
-	IndexType index_type;
-
-	index_type.name = RTreeIndex::TYPE_NAME;
-	index_type.create_instance = RTreeIndex::Create;
-	index_type.create_plan = RTreeIndex::CreatePlan;
-
-	// Register the index type
-	auto &db = loader.GetDatabaseInstance();
-	db.config.GetIndexTypes().RegisterIndexType(index_type);
-}
-
-} // namespace duckdb
+} // namespace spatial

@@ -3,11 +3,12 @@
 #include "spatial/geometry/bbox.hpp"
 #include "spatial/geometry/sgl.hpp"
 
-#include "duckdb/common/algorithm.hpp"
-#include "duckdb/common/allocator.hpp"
-#include "duckdb/common/vector.hpp"
+#include "spatial/compat/compat_base.hpp"
 
-namespace duckdb {
+#include <algorithm>
+#include <memory>
+
+namespace spatial {
 
 //======================================================================================================================
 // Flat RTree
@@ -90,13 +91,12 @@ public:
 	}
 
 	//! Construct a tree that owns its memory
-	FlatRTree(Allocator &allocator, const idx_t capacity_p, const idx_t node_size_p)
-	    : capacity(capacity_p), node_size(node_size_p) {
+	FlatRTree(const idx_t capacity_p, const idx_t node_size_p) : capacity(capacity_p), node_size(node_size_p) {
 		const auto size = GetMemorySize(capacity, node_size);
 		if (size > 0) {
-			owned_memory = allocator.Allocate(size);
+			owned_memory.reset(new idx_t[(size + sizeof(idx_t) - 1) / sizeof(idx_t)]);
 		}
-		Initialize(owned_memory.get());
+		Initialize(reinterpret_cast<data_ptr_t>(owned_memory.get()));
 	}
 
 	//! Construct a tree over caller-provided memory of at least GetMemorySize(capacity, node_size) bytes.
@@ -289,7 +289,7 @@ private:
 	}
 
 	static idx_t GetValueArraySize(const idx_t items) {
-		return AlignValue<idx_t, sizeof(idx_t)>(items * sizeof(T));
+		return AlignValue(items * sizeof(T), sizeof(idx_t));
 	}
 
 	//! Compute the cumulative per-layer node counts for the given item count
@@ -372,7 +372,7 @@ private:
 
 	vector<idx_t> layer_bounds;
 
-	AllocatedData owned_memory;
+	std::unique_ptr<idx_t[]> owned_memory;
 
 	typed_view<idx_t> idx_array;
 	typed_view<T> value_array;
@@ -381,4 +381,4 @@ private:
 	Box tree_box;
 };
 
-} // namespace duckdb
+} // namespace spatial

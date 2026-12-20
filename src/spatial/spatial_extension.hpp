@@ -1,13 +1,10 @@
 #pragma once
 
-#include "duckdb.hpp"
+#include "spatial/compat/compat_function.hpp"
 
-namespace duckdb {
+namespace spatial {
 
-class SpatialExtension final : public Extension {
-public:
-	void Load(ExtensionLoader &loader) override;
-	std::string Name() override;
-};
+//! Registers everything spatial provides
+void LoadSpatial(ExtensionLoader &loader);
 
-} // namespace duckdb
+} // namespace spatial

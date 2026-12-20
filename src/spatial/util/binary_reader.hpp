@@ -4,9 +4,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include "duckdb/common/exception.hpp"
+#include "spatial/compat/compat_function.hpp"
 
-namespace duckdb {
+namespace spatial {
 
 class BinaryReader {
 public:
@@ -86,4 +86,4 @@ private:
 	const char *ptr;
 };
 
-} // namespace duckdb
+} // namespace spatial

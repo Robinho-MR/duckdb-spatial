@@ -1,11 +1,11 @@
 #pragma once
-#include "duckdb/common/string.hpp"
+#include "spatial/compat/compat_function.hpp"
 
-namespace duckdb {
+namespace spatial {
 
 class ExtensionLoader;
 
 bool IdentifyProjCRS(const char *crs, string &auth_name, string &auth_code);
 void RegisterProjModule(ExtensionLoader &db);
 
-} // namespace duckdb
+} // namespace spatial

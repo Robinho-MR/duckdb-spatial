@@ -1,11 +1,8 @@
 #include "wkb_module.hpp"
 
-#include "duckdb/common/types.hpp"
-#include "duckdb/common/operator/cast_operators.hpp"
-#include "duckdb/main/extension/extension_loader.hpp"
-#include "duckdb/common/types/geometry.hpp"
+#include "spatial/compat/compat_function.hpp"
 
-namespace duckdb {
+namespace spatial {
 namespace {
 
 struct WKBTypes {
@@ -56,4 +53,4 @@ void RegisterWKBModule(ExtensionLoader &loader) {
 	WKBTypes::Register(loader);
 }
 
-} // namespace duckdb
+} // namespace spatial

@@ -25,7 +25,7 @@ FROM
 # First pass, disable extension optimizer
 #-----------------------------------------------------------------------------------------------------------------------
 statement ok
-pragma disabled_optimizers='extension'
+SET enable_overlap_join=false
 
 # There should be no matches
 query IIII
@@ -38,7 +38,7 @@ SELECT * FROM lhs JOIN rhs ON ST_Intersects(lhs.geom, ST_Translate(rhs.geom, -10
 ----
 
 statement ok
-pragma disabled_optimizers=''
+SET enable_overlap_join=true
 
 query IIII
 SELECT * FROM lhs JOIN rhs ON st_intersects(lhs.geom, rhs.geom);

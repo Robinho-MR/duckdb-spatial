@@ -4,14 +4,11 @@
 #include "spatial/spatial_types.hpp"
 #include "spatial/util/math.hpp"
 
-#include "duckdb/common/error_data.hpp"
-#include "duckdb/common/operator/cast_operators.hpp"
-#include "duckdb/common/vector_operations/generic_executor.hpp"
-#include "duckdb/main/extension/extension_loader.hpp"
+#include "spatial/compat/compat_function.hpp"
 #include "spatial/util/binary_reader.hpp"
 #include "spatial/util/binary_writer.hpp"
 
-namespace duckdb {
+namespace spatial {
 
 namespace {
 
@@ -1132,4 +1129,4 @@ void RegisterSpatialCastFunctions(ExtensionLoader &loader) {
 	BoxCasts::Register(loader);
 }
 
-} // namespace duckdb
+} // namespace spatial

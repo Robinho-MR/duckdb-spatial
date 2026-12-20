@@ -24,6 +24,6 @@ CREATE INDEX my_idx ON t1 USING RTREE (geom);
 
 # RTREE is used
 query II
-EXPLAIN SELECT count(*) FROM t1 WHERE ST_Within(geom, ST_MakeEnvelope(45, 45, 65, 65));
+EXPLAIN ANALYZE SELECT count(*) FROM t1 WHERE ST_Within(geom, ST_MakeEnvelope(45, 45, 65, 65));
 ----
-physical_plan	<REGEX>:.*RTREE_INDEX_SCAN.*
+analyzed_plan	<REGEX>:.*Type: Index Scan.*

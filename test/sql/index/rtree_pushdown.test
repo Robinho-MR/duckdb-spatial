@@ -17,28 +17,32 @@ CREATE INDEX my_idx ON t1 USING RTREE (geom);
 
 # Check that we get an index scan if we add an AND clause
 query II
-EXPLAIN SELECT * FROM t1 WHERE st_within(geom, 'POINT (1 2)'::GEOMETRY) AND id = 2;
+EXPLAIN ANALYZE SELECT * FROM t1 WHERE st_within(geom, 'POINT (1 2)'::GEOMETRY) AND id = 2;
 ----
-physical_plan	<REGEX>:.*RTREE_INDEX_SCAN.*
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
 
 
 # Check that we get the index scan as long as there is a constant foldable value
 query II
-EXPLAIN SELECT * FROM t1 WHERE st_within(geom, ST_FlipCoordinates('POINT (1 2)'::GEOMETRY));
+EXPLAIN ANALYZE SELECT * FROM t1 WHERE st_within(geom, ST_FlipCoordinates('POINT (1 2)'::GEOMETRY));
 ----
-physical_plan	<REGEX>:.*RTREE_INDEX_SCAN.*
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
 
 
 # Check that we DONT get an index scan from OR clause
 query II
-EXPLAIN SELECT * FROM t1 WHERE st_within(geom, ST_FlipCoordinates('POINT (1 2)'::GEOMETRY)) OR id = 2;
+EXPLAIN ANALYZE SELECT * FROM t1 WHERE st_within(geom, ST_FlipCoordinates('POINT (1 2)'::GEOMETRY)) OR id = 2;
 ----
-physical_plan	<REGEX>:.*SEQ_SCAN.*
+analyzed_plan	<!REGEX>:.*Type: Index Scan.*
 
 
-# Check that we DONT get an index scan if there are multiple matches
-# TODO: In the future, we may union these together and do an index scan with a single predicate
+# Check that we DONT get an index scan if there are multiple matches: the filter stays above the scan
 query II
-EXPLAIN SELECT * FROM t1 WHERE st_within(geom, 'POINT (1 2)'::GEOMETRY) AND st_within(geom, 'POINT (4 4)'::GEOMETRY)
+EXPLAIN ANALYZE SELECT * FROM t1 WHERE st_within(geom, 'POINT (1 2)'::GEOMETRY) AND st_within(geom, 'POINT (4 4)'::GEOMETRY)
 ----
-physical_plan	<REGEX>:.*SEQ_SCAN.*
+analyzed_plan	<!REGEX>:.*Type: Index Scan.*
+
+query II
+SELECT * FROM t1 WHERE st_within(geom, 'POINT (2 2)'::GEOMETRY) AND st_intersects(geom, ST_MakeEnvelope(0, 0, 5, 5))
+----
+POINT (2 2)	3

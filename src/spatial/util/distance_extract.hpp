@@ -1,6 +1,6 @@
 #pragma once
 
-namespace duckdb {
+namespace spatial {
 
 struct FunctionData;
 
@@ -9,4 +9,4 @@ struct ST_DWithinHelper {
 	static bool TryGetConstDistance(const unique_ptr<FunctionData> &bind_data, double &result);
 };
 
-} // namespace duckdb
+} // namespace spatial

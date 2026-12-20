@@ -1,0 +1,68 @@
+# name: test/sql/index/rtree_old_format.test
+# description: R-tree indexes stored by the spatial extension before it moved to the C API can be read.
+# group: [index]
+
+# test/data/rtree_v1_spatial.db was written by the DuckDB v2.0.1 release CLI with the released spatial extension:
+#   CREATE TABLE points AS SELECT i AS id, ST_Point((i % 40) * 10.0, (i // 40) * 10.0) AS geom FROM range(2000) t(i);
+#   CREATE INDEX points_idx ON points USING RTREE (geom);
+#   CREATE TABLE boxes AS SELECT i AS id, ST_MakeEnvelope(i, i, i + 5, i + 5) AS geom FROM range(300) t(i);
+#   CREATE INDEX boxes_idx ON boxes USING RTREE (geom) WITH (max_node_capacity = 4, min_node_capacity = 2);
+#   CREATE TABLE empty_t (geom GEOMETRY);
+#   CREATE INDEX empty_idx ON empty_t USING RTREE (geom);
+#   DELETE FROM points WHERE id % 10 = 3;
+#   INSERT INTO points SELECT 5000 + i, ST_Point(1000.0 + i, 1000.0 + i) FROM range(50) t(i);
+#   CHECKPOINT;
+# The results below are those v2.0.1 returned.
+
+require spatial
+
+statement ok
+ATTACH 'test/data/rtree_v1_spatial.db' AS old_spatial (READ_ONLY);
+
+query TTT
+SELECT catalog_name, table_name, index_name FROM pragma_rtree_index_info() WHERE catalog_name = 'old_spatial' ORDER BY 3;
+----
+old_spatial	boxes	boxes_idx
+old_spatial	empty_t	empty_idx
+old_spatial	points	points_idx
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM old_spatial.points WHERE ST_Intersects(geom, ST_MakeEnvelope(95, 95, 205, 205));
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query II
+SELECT count(*), sum(id) FROM old_spatial.points WHERE ST_Intersects(geom, ST_MakeEnvelope(95, 95, 205, 205));
+----
+110	67672
+
+query II
+SELECT count(*), sum(id) FROM old_spatial.points WHERE ST_Intersects(geom, ST_MakeEnvelope(1010, 1010, 1020, 1020));
+----
+11	55165
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM old_spatial.boxes WHERE ST_Intersects(geom, ST_MakeEnvelope(100, 100, 101, 101));
+----
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
+
+query II
+SELECT count(*), sum(id) FROM old_spatial.boxes WHERE ST_Intersects(geom, ST_MakeEnvelope(100, 100, 101, 101));
+----
+7	686
+
+# Every row of the tables is in their trees: 2000 points, less the 200 deleted, and the 50 inserted
+query I
+SELECT count(*) FROM old_spatial.points WHERE ST_Intersects(geom, ST_MakeEnvelope(-1, -1, 5000, 5000));
+----
+1850
+
+query I
+SELECT count(*) FROM old_spatial.boxes WHERE ST_Intersects(geom, ST_MakeEnvelope(-1, -1, 5000, 5000));
+----
+300
+
+query I
+SELECT count(*) FROM old_spatial.empty_t WHERE ST_Intersects(geom, ST_MakeEnvelope(0, 0, 1, 1));
+----
+0

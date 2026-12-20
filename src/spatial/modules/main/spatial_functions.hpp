@@ -1,8 +1,8 @@
 #pragma once
 
-#include "duckdb/common/typedefs.hpp"
+#include "spatial/compat/compat_function.hpp"
 
-namespace duckdb {
+namespace spatial {
 
 class ExtensionLoader;
 
@@ -26,4 +26,4 @@ public:
 	static void Box2DToVarchar(Vector &source, Vector &result, idx_t count);
 };
 
-} // namespace duckdb
+} // namespace spatial

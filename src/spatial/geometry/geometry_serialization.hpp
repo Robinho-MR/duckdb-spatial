@@ -10,7 +10,7 @@ class geometry;
 class prepared_geometry;
 } // namespace sgl
 
-namespace duckdb {
+namespace spatial {
 
 class ArenaAllocator;
 class Value;
@@ -28,4 +28,4 @@ struct Serde {
 	static bool TryGetBounds(const Value &value, Box2D<float> &bbox);
 };
 
-} // namespace duckdb
+} // namespace spatial

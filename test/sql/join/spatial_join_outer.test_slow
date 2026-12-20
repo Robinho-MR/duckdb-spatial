@@ -30,7 +30,7 @@ FROM
 # First pass, disable extension optimizer
 #-----------------------------------------------------------------------------------------------------------------------
 statement ok
-pragma disabled_optimizers='extension'
+SET enable_overlap_join=false
 
 # Ensure we get the right plans
 
@@ -84,7 +84,7 @@ SELECT * FROM lhs FULL OUTER JOIN rhs ON st_intersects(lhs.geom, rhs.geom);
 # Second pass, enable extension optimizer
 #-----------------------------------------------------------------------------------------------------------------------
 statement ok
-pragma disabled_optimizers=''
+SET enable_overlap_join=true
 
 # Ensure we get the right plans
 
@@ -92,25 +92,25 @@ pragma disabled_optimizers=''
 query II
 EXPLAIN SELECT * FROM lhs JOIN rhs ON st_intersects(lhs.geom, rhs.geom);
 ----
-physical_plan	<REGEX>:.*SPATIAL_JOIN.*Join Type: INNER.*
+physical_plan	<REGEX>:.*OVERLAP_JOIN.*Join Type: INNER.*
 
 # LEFT JOIN PLAN
 query II
 EXPLAIN SELECT * FROM lhs LEFT JOIN rhs ON st_intersects(lhs.geom, rhs.geom);
 ----
-physical_plan	<REGEX>:.*SPATIAL_JOIN.*Join Type: LEFT.*
+physical_plan	<REGEX>:.*OVERLAP_JOIN.*Join Type: LEFT.*
 
 # RIGHT JOIN PLAN
 query II
 EXPLAIN SELECT * FROM lhs RIGHT JOIN rhs ON st_intersects(lhs.geom, rhs.geom);
 ----
-physical_plan	<REGEX>:.*SPATIAL_JOIN.*
+physical_plan	<REGEX>:.*OVERLAP_JOIN.*
 
 # FULL JOIN PLAN
 query II
 EXPLAIN SELECT * FROM lhs FULL OUTER JOIN rhs ON st_intersects(lhs.geom, rhs.geom);
 ----
-physical_plan	<REGEX>:.*SPATIAL_JOIN.*Join Type: FULL.*
+physical_plan	<REGEX>:.*OVERLAP_JOIN.*Join Type: FULL.*
 
 # Ensure we get the right reuslts
 

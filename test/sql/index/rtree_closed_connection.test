@@ -41,9 +41,9 @@ statement ok
 SET profiling_renderer_settings = MAP {'operator_casing': 'upper'};
 
 query II
-EXPLAIN SELECT count(*) FROM t WHERE ST_Intersects(geom, ST_MakeEnvelope(0, 0, 50, 50));
+EXPLAIN ANALYZE SELECT count(*) FROM t WHERE ST_Intersects(geom, ST_MakeEnvelope(0, 0, 50, 50));
 ----
-physical_plan	<REGEX>:.*RTREE_INDEX_SCAN.*
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
 
 query I
 SELECT count(*) FROM t WHERE ST_Intersects(geom, ST_MakeEnvelope(0, 0, 50, 50));

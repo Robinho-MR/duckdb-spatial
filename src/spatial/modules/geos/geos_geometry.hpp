@@ -2,10 +2,9 @@
 
 #include "geos_c.h"
 
-#include "duckdb/common/vector.hpp"
-#include "duckdb/common/unique_ptr.hpp"
+#include "spatial/compat/compat_function.hpp"
 
-namespace duckdb {
+namespace spatial {
 
 class GeosGeometry;
 class PreparedGeosGeometry;
@@ -737,4 +736,4 @@ inline bool PreparedGeosGeometry::distance_within(const GeosGeometry &other, dou
 	return GEOSPreparedDistanceWithin_r(handle, prepared, other.geom, distance);
 }
 
-} // namespace duckdb
+} // namespace spatial

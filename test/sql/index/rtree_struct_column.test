@@ -16,9 +16,9 @@ statement ok
 CREATE INDEX s_rt ON s USING RTREE (g);
 
 query II
-EXPLAIN SELECT id, st.a FROM s WHERE ST_Intersects(g, ST_MakeEnvelope(10, 0, 20, 1));
+EXPLAIN ANALYZE SELECT id, st.a FROM s WHERE ST_Intersects(g, ST_MakeEnvelope(10, 0, 20, 1));
 ----
-physical_plan	<REGEX>:.*RTREE_INDEX_SCAN.*
+analyzed_plan	<REGEX>:.*Type: Index Scan.*
 
 # Struct field extract
 query II rowsort

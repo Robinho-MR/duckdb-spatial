@@ -2,7 +2,7 @@
 
 #include "spatial/index/rtree/rtree.hpp"
 
-namespace duckdb {
+namespace spatial {
 
 class RTreeScanner {
 public:
@@ -18,7 +18,7 @@ private:
 		explicit NodeScanState(const RTreePointer &pointer_p) : pointer(pointer_p), entry_idx(0) {
 		}
 	};
-	vector<NodeScanState> stack;
+	std::vector<NodeScanState> stack;
 	idx_t level = 0;
 };
 
@@ -82,4 +82,4 @@ inline void RTreeScanner::Scan(const RTree &tree, FUNC &&handler) {
 	}
 }
 
-} // namespace duckdb
+} // namespace spatial

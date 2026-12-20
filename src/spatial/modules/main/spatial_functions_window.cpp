@@ -7,28 +7,13 @@
 #include "spatial/util/function_builder.hpp"
 #include "spatial/util/math.hpp"
 
-#include "duckdb/catalog/catalog.hpp"
-#include "duckdb/catalog/catalog_entry/function_entry.hpp"
-#include "duckdb/common/printer.hpp"
-#include "duckdb/common/random_engine.hpp"
-#include "duckdb/common/stl_allocator.hpp"
-#include "duckdb/common/types/geometry.hpp"
-#include "duckdb/common/vector/flat_vector.hpp"
-#include "duckdb/function/window/window_boundaries_state.hpp"
-#include "duckdb/function/window/window_collection.hpp"
-#include "duckdb/function/window/window_executor.hpp"
-#include "duckdb/function/window/window_shared_expressions.hpp"
-#include "duckdb/function/window_function.hpp"
-#include "duckdb/main/extension/extension_loader.hpp"
-#include "duckdb/parser/parsed_data/create_window_function_info.hpp"
-#include "duckdb/planner/expression/bound_window_expression.hpp"
-#include "duckdb/storage/arena_allocator.hpp"
+#include "spatial/compat/compat_function.hpp"
 
-#include <chrono>
 #include <cmath>
-#include <thread>
+#include <cstring>
+#include <limits>
 
-namespace duckdb {
+namespace spatial {
 
 namespace {
 
@@ -50,29 +35,24 @@ namespace {
 //  - `NAME`, the `BindData` with the (constant) clustering parameters, and `Bind()`.
 //  - The `ThreadState` that its tasks need for each thread.
 //  - The `StagedPartition`, which clusters a partition in stages, with:
-//    - `StagedPartition(allocator, bind_data, begin, end)`
+//    - `StagedPartition(bind_data, begin, end)`
 //    - `bool NextStage(idx_t &task_count)`, which moves on to the next stage, and returns false once the partition has
 //      been labeled. This is called by a single thread, once all the tasks of the previous stage have been executed.
 //    - `void ExecuteTask(context, task_idx)`, which executes a task of the current stage (concurrently).
-//    - `const char *GetStageName()`, for debugging.
+//    - `const char *GetStageName()`, for the errors of unexpected stages.
 
-// #define DUCKDB_SPATIAL_DEBUG_CLUSTERING
-
-//! A vector whose memory is allocated (and tracked) by a DuckDB allocator. Used for everything that can be as large
-//! as the number of rows, so that it counts towards the memory limit.
-template <class T>
-using TrackedVector = vector<T, true, stl_allocator<T>>;
+//! The window partition handle: the rows of the hash group, read through cursors of the calling worker
+using WindowPartition = cxx::WindowFunction::WindowPartition;
 
 //! Everything that a clustering task has access to
 template <class BIND_DATA, class THREAD_STATE>
 struct ClusteringContext {
-	Allocator &allocator;
 	//! The clustering parameters
 	const BIND_DATA &bind_data;
 	//! The cluster label of each row in the hash group (INVALID_INDEX for noise)
 	idx_t *labels;
 	//! Reads the geometries of the hash group
-	WindowCursor &cursor;
+	WindowPartition &partition;
 	//! Memory of the thread executing the task, which is released once the partition has been clustered. Until then,
 	//! anything allocated in it can be used by all threads.
 	ArenaAllocator &arena;
@@ -84,17 +64,17 @@ struct ClusteringContext {
 	template <class CALLBACK>
 	void ScanGeometries(const idx_t beg_row, const idx_t end_row, CALLBACK &&callback) {
 		for (idx_t row = beg_row; row < end_row;) {
-			cursor.Seek(row);
-
-			// Process the rest of the scanned chunk
-			const auto chunk_beg = cursor.state.current_row_index;
-			const auto chunk_end = MinValue(end_row, cursor.state.next_row_index);
-			auto &geom_vec = cursor.chunk.data[0];
-			const auto geom_data = FlatVector::GetData<string_t>(geom_vec);
+			// Process the rest of the chunk that holds the row
+			idx_t chunk_beg = 0;
+			idx_t chunk_count = 0;
+			const auto geom_vec = partition.GetInput(0, row, chunk_beg, chunk_count);
+			const auto view = geom_vec.GetView();
+			const auto chunk_end = MinValue(end_row, chunk_beg + chunk_count);
+			const auto geom_data = view.Data<string_t>();
 
 			for (; row < chunk_end; row++) {
 				const auto chunk_idx = row - chunk_beg;
-				const auto blob = FlatVector::IsNull(geom_vec, chunk_idx) ? nullptr : &geom_data[chunk_idx];
+				const auto blob = view.IsValid(chunk_idx) ? &geom_data[view.SelAt(chunk_idx)] : nullptr;
 				if (!callback(row, blob)) {
 					return;
 				}
@@ -102,6 +82,30 @@ struct ClusteringContext {
 		}
 	}
 };
+
+//! Whether a GEOMETRY value is a point. This only reads the header of the geometry.
+bool IsPoint(const string_t &blob) {
+	if (blob.GetSize() < 5) {
+		return false;
+	}
+	const auto data = blob.GetData();
+	uint32_t type = 0;
+	memcpy(&type, data + 1, sizeof(type));
+	if (data[0] == 0) {
+		// Big endian
+		type = ((type & 0xFFu) << 24) | ((type & 0xFF00u) << 8) | ((type >> 8) & 0xFF00u) | (type >> 24);
+	}
+	return (type & 0x0FFFFFFFu) % 1000 == 1;
+}
+
+//! The value of a parameter that must be a non-NULL constant
+cxx::Value GetNonNullConstant(cxx::FunctionBindInput &input, const char *name, const idx_t index) {
+	auto value = input.GetConstantArgument(index);
+	if (value.IsNull()) {
+		throw BinderException("The %s argument in function %s must not be NULL", input.GetArgName(index), name);
+	}
+	return value;
+}
 
 template <class ALGORITHM>
 struct ClusteringWindowFunction {
@@ -116,191 +120,119 @@ struct ClusteringWindowFunction {
 	//------------------------------------------------------------------------------------------------------------------
 	// Global State
 	//------------------------------------------------------------------------------------------------------------------
-	enum class Stage : uint8_t { SMALL, LARGE, DONE };
+	enum class Stage : uint8_t { INIT, SMALL, LARGE, DONE };
 
-	struct Task {
-		Stage stage = Stage::DONE;
-		//! The small partition (SMALL), or the task of the current stage of the large partition (LARGE)
-		idx_t index = 0;
-	};
-
-	class GlobalState final : public WindowExecutorGlobalState {
+	class GlobalState {
 	public:
-		GlobalState(ClientContext &client, const WindowExecutor &executor, const idx_t payload_count,
-		            const ValidityMask &partition_mask, const ValidityMask &order_mask)
-		    : WindowExecutorGlobalState(client, executor, payload_count, partition_mask, order_mask),
-		      allocator(BufferAllocator::Get(client)), geom_idx(executor.child_idx[0]),
-		      bind_data(executor.wexpr.BindInfo()->Cast<BindData>()),
-		      labels(payload_count, DConstants::INVALID_INDEX, allocator), small_partitions(allocator) {
-
-			// Split the hash group into its partitions (the partition mask has been computed at this point)
-			for (idx_t beg = 0; beg < payload_count;) {
-				idx_t n = 1;
-				const auto end = WindowBoundariesState::FindNextStart(partition_mask, beg + 1, payload_count, n);
-				if (end - beg > PARALLEL_THRESHOLD) {
-					large_partitions.emplace_back(beg, end);
+		GlobalState(cxx::WindowFunction::GlobalInitInput &input)
+		    : bind_data(input.GetBindData<BindData>()), labels(input.GetRowCount(), DConstants::INVALID_INDEX) {
+			// Split the hash group into its partitions
+			for (idx_t i = 0; i < input.GetPartitionCount(); i++) {
+				const auto range = input.GetPartition(i);
+				if (range.end - range.begin > PARALLEL_THRESHOLD) {
+					large_partitions.emplace_back(range.begin, range.end);
 				} else {
-					small_partitions.emplace_back(beg, end);
+					small_partitions.emplace_back(range.begin, range.end);
 				}
-				beg = end;
 			}
-
-			// Start by clustering all the small partitions
-			stage = Stage::SMALL;
-			total_tasks = small_partitions.size();
 		}
 
-		//! Get the next task to execute. Returns false if there is none available right now.
-		bool TryGetTask(Task &task) {
-			lock_guard<mutex> guard(lock);
-			while (stage != Stage::DONE) {
-				if (next_task < total_tasks) {
-					task.stage = stage;
-					task.index = next_task++;
-					return true;
-				}
-				if (completed_tasks < total_tasks) {
-					// Wait for the other threads to finish this stage
-					return false;
-				}
-				NextStage();
-			}
-			return false;
-		}
-
-		//! Stop handing out tasks (e.g. after an error)
-		void Abort() {
-			lock_guard<mutex> guard(lock);
-			stage = Stage::DONE;
-		}
-
-	private:
-		void NextStage() {
-			next_task = 0;
-			completed_tasks = 0;
-
-#ifdef DUCKDB_SPATIAL_DEBUG_CLUSTERING
-			// TODO: Move this into proper profiling metrics later
-			const auto now = std::chrono::steady_clock::now();
-			if (stage != Stage::DONE) {
-				const auto stage_name = stage == Stage::SMALL ? "SMALL" : large_partition->GetStageName();
-				Printer::PrintF("%s %s: %.3fs\n", ALGORITHM::NAME, stage_name,
-				                std::chrono::duration<double>(now - stage_start).count());
-			}
-			stage_start = now;
-#endif
-
-			idx_t task_count = 0;
-			if (stage == Stage::LARGE) {
+		//! Move on to the next stage. Called by one thread at a time, once all the tasks of the stage are done.
+		bool NextStage(idx_t &task_count) {
+			switch (stage) {
+			case Stage::INIT:
+				// Start by clustering all the small partitions
+				stage = Stage::SMALL;
+				task_count = small_partitions.size();
+				return true;
+			case Stage::LARGE:
 				if (large_partition->NextStage(task_count)) {
-					total_tasks = task_count;
-					return;
+					return true;
 				}
 				// Done with this large partition, release its memory
 				large_partition.reset();
 				for (auto &arena : arenas) {
-					arena.get().FreeAll();
+					arena.get().Destroy();
 				}
 				large_partition_idx++;
+				break;
+			case Stage::SMALL:
+				break;
+			case Stage::DONE:
+				return false;
 			}
 
 			// Start clustering the next large partition (if any)
 			for (; large_partition_idx < large_partitions.size(); large_partition_idx++) {
 				const auto &range = large_partitions[large_partition_idx];
-				large_partition = make_uniq<StagedPartition>(allocator, bind_data, range.first, range.second);
+				large_partition = make_uniq<StagedPartition>(bind_data, range.first, range.second);
 				if (large_partition->NextStage(task_count)) {
 					stage = Stage::LARGE;
-					total_tasks = task_count;
-					return;
+					return true;
 				}
 				large_partition.reset();
 			}
 
 			stage = Stage::DONE;
-			total_tasks = 0;
+			return false;
 		}
 
 	public:
-		Allocator &allocator;
-
-		//! The geometry column in the window collection
-		const column_t geom_idx;
 		//! The clustering parameters
 		const BindData &bind_data;
 
 		//! The cluster label of each row in the hash group (INVALID_INDEX for noise)
-		TrackedVector<idx_t> labels;
+		vector<idx_t> labels;
 
 		//! The [begin, end) rows of the partitions in the hash group. There can be as many small partitions as rows.
-		TrackedVector<pair<idx_t, idx_t>> small_partitions;
+		vector<pair<idx_t, idx_t>> small_partitions;
 		vector<pair<idx_t, idx_t>> large_partitions;
 
 		//! The arenas of the threads working on this hash group (one per local state)
-		mutable vector<reference<ArenaAllocator>> arenas;
-		mutable mutex arenas_lock;
+		vector<reference<ArenaAllocator>> arenas;
+		mutex arenas_lock;
 
-		//! The current processing stage
-		atomic<Stage> stage {Stage::DONE};
-		//! The tasks of the current stage
-		idx_t total_tasks = 0;
-		idx_t next_task = 0;
-		atomic<idx_t> completed_tasks {0};
+		//! Hands out the tasks of the stages to the threads of the hash group
+		cxx::WindowTaskQueue queue;
+		//! The current processing stage, which only changes while no task runs
+		Stage stage = Stage::INIT;
 
 		//! The large partition that is currently being clustered
 		idx_t large_partition_idx = 0;
 		unique_ptr<StagedPartition> large_partition;
-
-#ifdef DUCKDB_SPATIAL_DEBUG_CLUSTERING
-		std::chrono::steady_clock::time_point stage_start = std::chrono::steady_clock::now();
-#endif
-
-	private:
-		mutex lock;
 	};
 
 	//------------------------------------------------------------------------------------------------------------------
 	// Local State
 	//------------------------------------------------------------------------------------------------------------------
-	class LocalState final : public WindowExecutorLocalState {
-	public:
-		LocalState(ExecutionContext &context, const GlobalState &gstate)
-		    : WindowExecutorLocalState(context, gstate), arena(BufferAllocator::Get(context.client)) {
-			lock_guard<mutex> guard(gstate.arenas_lock);
-			gstate.arenas.push_back(arena);
-		}
-
-		//! Reads the geometries from the window collection
-		unique_ptr<WindowCursor> cursor;
+	struct LocalState {
 		//! The memory of this thread for clustering a partition
 		ArenaAllocator arena;
 		//! The algorithm specific state of this thread
 		ThreadState thread_state;
 	};
 
-	static void ExecuteTask(GlobalState &gstate, LocalState &lstate, const Task &task) {
-		Context context {gstate.allocator, gstate.bind_data, gstate.labels.data(),
-		                 *lstate.cursor,   lstate.arena,      lstate.thread_state};
-
-		switch (task.stage) {
+	static void ExecuteTask(GlobalState &gstate, Context &context, const idx_t task_idx) {
+		switch (gstate.stage) {
 		case Stage::SMALL: {
 			// Cluster the whole partition on this thread, by running all of its stages
-			const auto &range = gstate.small_partitions[task.index];
+			const auto &range = gstate.small_partitions[task_idx];
 			{
-				StagedPartition partition(gstate.allocator, gstate.bind_data, range.first, range.second);
+				StagedPartition partition(gstate.bind_data, range.first, range.second);
 				idx_t task_count = 0;
 				while (partition.NextStage(task_count)) {
-					for (idx_t task_idx = 0; task_idx < task_count; task_idx++) {
-						partition.ExecuteTask(context, task_idx);
+					for (idx_t i = 0; i < task_count; i++) {
+						partition.ExecuteTask(context, i);
 					}
 				}
 			}
 			// Release the memory of the partition
-			lstate.arena.FreeAll();
+			context.arena.Destroy();
 		} break;
 		case Stage::LARGE:
-			gstate.large_partition->ExecuteTask(context, task.index);
+			gstate.large_partition->ExecuteTask(context, task_idx);
 			break;
-		case Stage::DONE:
+		default:
 			break;
 		}
 	}
@@ -308,67 +240,41 @@ struct ClusteringWindowFunction {
 	//------------------------------------------------------------------------------------------------------------------
 	// Window Function Callbacks
 	//------------------------------------------------------------------------------------------------------------------
-	static void GetSharing(WindowExecutor &executor, WindowSharedExpressions &shared) {
-		// Only materialize the geometries, the (constant) parameters are in the bind data
-		const auto &wexpr = executor.wexpr;
-		executor.child_idx.emplace_back(shared.RegisterCollection(wexpr.GetChildren()[0], false));
+	static void GlobalInit(cxx::WindowFunction::GlobalInitInput &input) {
+		input.EmplaceState<GlobalState>(input);
 	}
 
-	static unique_ptr<GlobalSinkState> GetGlobal(ClientContext &client, const WindowExecutor &executor,
-	                                             const idx_t payload_count, const ValidityMask &partition_mask,
-	                                             const ValidityMask &order_mask) {
-		return make_uniq<GlobalState>(client, executor, payload_count, partition_mask, order_mask);
+	static void LocalInit(cxx::WindowFunction::LocalInitInput &input) {
+		auto &gstate = *input.GetGlobalState<GlobalState>();
+		auto &lstate = input.EmplaceState<LocalState>();
+		lock_guard<mutex> guard(gstate.arenas_lock);
+		gstate.arenas.push_back(lstate.arena);
 	}
 
-	static unique_ptr<LocalSinkState> GetLocal(ExecutionContext &context, const GlobalSinkState &gstate) {
-		return make_uniq<LocalState>(context, gstate.Cast<GlobalState>());
+	static void Finalize(cxx::WindowFunction::FinalizeInput &input) {
+		auto &gstate = *input.GetGlobalState<GlobalState>();
+		auto &lstate = *input.GetLocalState<LocalState>();
+		Context context {gstate.bind_data, gstate.labels.data(), input.GetPartition(), lstate.arena,
+		                 lstate.thread_state};
+
+		// Every thread of the hash group calls this, and takes tasks until all the clustering is done. The queue
+		// checks whether the query was interrupted between the tasks, and stops the other threads on an error.
+		gstate.queue.Work(
+		    input.GetContext(), [&](idx_t &task_count) { return gstate.NextStage(task_count); },
+		    [&](const idx_t task_idx) { ExecuteTask(gstate, context, task_idx); });
 	}
 
-	static void Finalize(ExecutionContext &context, optional_ptr<WindowCollection> collection,
-	                     OperatorSinkInput &sink) {
-		auto &gstate = sink.global_state.Cast<GlobalState>();
-		auto &lstate = sink.local_state.Cast<LocalState>();
-
-		D_ASSERT(collection);
-		lstate.cursor = make_uniq<WindowCursor>(*collection, gstate.geom_idx);
-
-		// Every thread of the hash group calls this, and none may return before all the clustering is done
-		try {
-			Task task;
-			while (gstate.stage.load() != Stage::DONE) {
-				// The clustering can take a while, so check whether the query was interrupted between the tasks
-				if (context.client.IsInterrupted()) {
-					throw InterruptException();
-				}
-				if (!gstate.TryGetTask(task)) {
-					std::this_thread::yield();
-					continue;
-				}
-				ExecuteTask(gstate, lstate, task);
-				++gstate.completed_tasks;
-			}
-		} catch (...) {
-			// Make sure the other threads stop waiting for us
-			gstate.Abort();
-			throw;
-		}
-
-		// Unpin the collection
-		lstate.cursor.reset();
-	}
-
-	static void Evaluate(ExecutionContext &context, DataChunk &eval_chunk, DataChunk &bounds, Vector &result,
-	                     idx_t row_idx, OperatorSinkInput &sink) {
-		auto &gstate = sink.global_state.Cast<GlobalState>();
-		const auto count = eval_chunk.size();
-
-		auto writer = FlatVector::Writer<int64_t>(result, count);
-		for (idx_t i = 0; i < count; i++) {
+	static void Evaluate(cxx::WindowFunction::EvaluateInput &input) {
+		const auto &gstate = *input.GetGlobalState<GlobalState>();
+		const auto row_idx = input.FirstRow();
+		auto result = input.GetResult();
+		auto result_data = result.GetDataMutable<int64_t>();
+		for (idx_t i = 0; i < input.RowCount(); i++) {
 			const auto label = gstate.labels[row_idx + i];
 			if (label == DConstants::INVALID_INDEX) {
-				writer.WriteNull();
+				result.SetNull(i);
 			} else {
-				writer.WriteValue(UnsafeNumericCast<int64_t>(label));
+				result_data[i] = UnsafeNumericCast<int64_t>(label);
 			}
 		}
 	}
@@ -376,14 +282,30 @@ struct ClusteringWindowFunction {
 	//------------------------------------------------------------------------------------------------------------------
 	// Function
 	//------------------------------------------------------------------------------------------------------------------
-	//! Get the window function, without its parameters
-	static WindowFunction GetFunction() {
-		WindowFunction function(ALGORITHM::NAME, {}, LogicalType::BIGINT, ExpressionType::WINDOW_FUNCTION,
-		                        ALGORITHM::Bind, nullptr, GetSharing, GetGlobal, GetLocal, nullptr, Finalize, Evaluate);
-		function.SetCanOrderBy(false);
-		function.SetCanIgnoreNulls(false);
-		function.SetFallible();
-		return function;
+	//! Register the window function, with the parameters after the geometry
+	static void Register(ExtensionLoader &loader, const vector<pair<const char *, LogicalType>> &parameters,
+	                     const char *description, const char *example) {
+		auto &factory = loader.GetFactory();
+		auto function = cxx::WindowFunction::Create(factory);
+		function.SetName(ALGORITHM::NAME)
+		    .WithSignature([&](cxx::FunctionSignature &sig) {
+			    sig.AddParameter("geom", LogicalType::GEOMETRY().ToCxx(factory));
+			    for (auto &parameter : parameters) {
+				    sig.AddParameter(parameter.first, parameter.second.ToCxx(factory));
+			    }
+			    sig.SetReturnType(LogicalType(LogicalType::BIGINT).ToCxx(factory));
+		    })
+		    .WithDocs([&](cxx::FunctionDocs &docs) {
+			    docs.SetDescription(FunctionBuilder::RemoveIndentAndTrailingWhitespace(description));
+			    docs.AddExample("", FunctionBuilder::RemoveIndentAndTrailingWhitespace(example));
+			    docs.AddCategory("cluster");
+		    })
+		    .SetBindCallback(ALGORITHM::Bind)
+		    .SetGlobalInitCallback(GlobalInit)
+		    .SetLocalInitCallback(LocalInit)
+		    .SetFinalizeCallback(Finalize)
+		    .SetEvaluateCallback(Evaluate);
+		loader.GetExtension().Register(function);
 	}
 };
 
@@ -414,38 +336,28 @@ struct ST_ClusterDBSCAN {
 	//------------------------------------------------------------------------------------------------------------------
 	// Bind Data
 	//------------------------------------------------------------------------------------------------------------------
-	// There is no serialization for this, which is fine: the function is just bound again when deserializing.
-	class BindData final : public FunctionData {
-	public:
-		BindData(const double eps_p, const idx_t min_points_p) : eps(eps_p), min_points(min_points_p) {
-		}
+	struct BindData {
+		//! The maximum neighbour distance
+		double eps;
+		//! The minimum number of neighbours (including itself) for a geometry to be a core geometry
+		idx_t min_points;
 
-		unique_ptr<FunctionData> Copy() const override {
-			return make_uniq<BindData>(eps, min_points);
-		}
-
-		bool Equals(const FunctionData &other_p) const override {
-			const auto &other = other_p.Cast<BindData>();
+		bool operator==(const BindData &other) const {
 			return eps == other.eps && min_points == other.min_points;
 		}
-
-		//! The maximum neighbour distance
-		const double eps;
-		//! The minimum number of neighbours (including itself) for a geometry to be a core geometry
-		const idx_t min_points;
 	};
 
-	static unique_ptr<FunctionData> Bind(BindWindowFunctionInput &input) {
+	static void Bind(cxx::WindowFunction::BindInput &input) {
 		// The parameters must be constant
-		const auto eps = input.GetNonNullConstant(1).GetValue<double>();
-		const auto min_points = input.GetNonNullConstant(2).GetValue<int64_t>();
+		const auto eps = GetNonNullConstant(input, NAME, 1).Get<double>();
+		const auto min_points = GetNonNullConstant(input, NAME, 2).Get<int64_t>();
 		if (std::isnan(eps) || eps < 0) {
 			throw BinderException("%s: eps must be a non-negative number, got %f", NAME, eps);
 		}
 		if (min_points < 0) {
 			throw BinderException("%s: minpoints must be a non-negative number, got %lld", NAME, min_points);
 		}
-		return make_uniq<BindData>(eps, UnsafeNumericCast<idx_t>(min_points));
+		input.SetBindData<BindData>(BindData {eps, UnsafeNumericCast<idx_t>(min_points)});
 	}
 
 	//------------------------------------------------------------------------------------------------------------------
@@ -618,7 +530,7 @@ struct ST_ClusterDBSCAN {
 				return;
 			}
 
-			if (Geometry::GetType(blob).first == GeometryType::POINT) {
+			if (IsPoint(blob)) {
 				item.x = extent.x_min;
 				item.y = extent.y_min;
 				return;
@@ -662,7 +574,7 @@ struct ST_ClusterDBSCAN {
 		auto only_points = true;
 		context.ScanGeometries(beg_row, end_row, [&](const idx_t, const string_t *blob) {
 			// This only reads the header of the geometry
-			only_points = !blob || Geometry::GetType(*blob).first == GeometryType::POINT;
+			only_points = !blob || IsPoint(*blob);
 			return only_points;
 		});
 		return only_points;
@@ -675,9 +587,9 @@ struct ST_ClusterDBSCAN {
 	template <class ITEM>
 	class Partition {
 	public:
-		Partition(Allocator &allocator_p, const idx_t begin_p, const idx_t end_p)
-		    : allocator(allocator_p), begin(begin_p), end(end_p), tree(allocator_p, end_p - begin_p, ITEM::NODE_SIZE),
-		      parent(end_p - begin_p, allocator_p), core(end_p - begin_p, allocator_p) {
+		Partition(const idx_t begin_p, const idx_t end_p)
+		    : begin(begin_p), end(end_p), tree(end_p - begin_p, ITEM::NODE_SIZE), parent(end_p - begin_p),
+		      core(end_p - begin_p) {
 			D_ASSERT(begin < end);
 		}
 
@@ -706,8 +618,11 @@ struct ST_ClusterDBSCAN {
 		void Build() {
 			const auto count = Count();
 			const auto scratch_size = FlatRTree<ITEM>::GetBuildScratchSize(count, ITEM::NODE_SIZE);
-			auto scratch = scratch_size ? allocator.Allocate(scratch_size) : AllocatedData();
-			tree.Build(count, scratch.get());
+			unique_ptr<uint32_t[]> scratch;
+			if (scratch_size) {
+				scratch.reset(new uint32_t[scratch_size / sizeof(uint32_t)]);
+			}
+			tree.Build(count, reinterpret_cast<data_ptr_t>(scratch.get()));
 		}
 
 		//! Find the core rows among the R-Tree leaves [beg_idx, end_idx)
@@ -747,7 +662,8 @@ struct ST_ClusterDBSCAN {
 						// Every pair of core neighbours is found from both sides, so only look at the lower rows.
 						// Do the cheapest checks first: skip the distance check if the rows are in the same cluster,
 						// unless the distance check is the cheaper one.
-						if (slot >= i || (ITEM::CHEAP_DISTANCE && !ITEM::IsWithinDistance(item, other_box, other, eps))) {
+						if (slot >= i ||
+						    (ITEM::CHEAP_DISTANCE && !ITEM::IsWithinDistance(item, other_box, other, eps))) {
 							return false;
 						}
 						if (!core[slot] || Find(i) == Find(slot)) {
@@ -847,8 +763,6 @@ struct ST_ClusterDBSCAN {
 		}
 
 	private:
-		Allocator &allocator;
-
 		//! The rows of the partition within the hash group
 		const idx_t begin;
 		const idx_t end;
@@ -858,10 +772,10 @@ struct ST_ClusterDBSCAN {
 
 		//! The union-find forest over the core rows. For non-core rows, this holds the first core neighbour instead
 		//! (or the row itself if there is none), which is never traversed by Find().
-		TrackedVector<atomic<idx_t>> parent;
+		vector<atomic<idx_t>> parent;
 
 		//! Whether a row is a core row (not a vector<bool>, since the rows are written concurrently)
-		TrackedVector<uint8_t> core;
+		vector<uint8_t> core;
 	};
 
 	//------------------------------------------------------------------------------------------------------------------
@@ -871,8 +785,8 @@ struct ST_ClusterDBSCAN {
 	//! then creates the partition with the right items, and executes the other stages on it.
 	class StagedPartition {
 	public:
-		StagedPartition(Allocator &allocator_p, const BindData &bind_data_p, const idx_t begin_p, const idx_t end_p)
-		    : allocator(allocator_p), bind_data(bind_data_p), eps(bind_data_p.eps), begin(begin_p), end(end_p) {
+		StagedPartition(const BindData &bind_data_p, const idx_t begin_p, const idx_t end_p)
+		    : bind_data(bind_data_p), eps(bind_data_p.eps), begin(begin_p), end(end_p) {
 		}
 
 		bool NextStage(idx_t &task_count) {
@@ -884,9 +798,9 @@ struct ST_ClusterDBSCAN {
 				return true;
 			case Stage::SCAN:
 				if (has_non_points) {
-					geometry_partition = make_uniq<Partition<GeometryItem>>(allocator, begin, end);
+					geometry_partition = make_uniq<Partition<GeometryItem>>(begin, end);
 				} else {
-					point_partition = make_uniq<Partition<PointItem>>(allocator, begin, end);
+					point_partition = make_uniq<Partition<PointItem>>(begin, end);
 				}
 				stage = Stage::LOAD;
 				task_count = GetMorselCount();
@@ -974,7 +888,6 @@ struct ST_ClusterDBSCAN {
 		}
 
 	private:
-		Allocator &allocator;
 		const BindData &bind_data;
 		const Eps eps;
 
@@ -1030,36 +943,9 @@ struct ST_ClusterDBSCAN {
 	// Register
 	//------------------------------------------------------------------------------------------------------------------
 	static void Register(ExtensionLoader &loader) {
-		auto function = ClusteringWindowFunction<ST_ClusterDBSCAN>::GetFunction();
-		function.GetSignature()
-		    .AddParameter("geom", LogicalType::GEOMETRY())
-		    .AddParameter("eps", LogicalType::DOUBLE)
-		    .AddParameter("minpoints", LogicalType::INTEGER)
-		    .SetReturnType(LogicalType::BIGINT);
-
-		CreateWindowFunctionInfo info(std::move(function));
-
-		FunctionDescription description;
-		description.parameter_names = {"geom", "eps", "minpoints"};
-		description.parameter_types = {LogicalType::GEOMETRY(), LogicalType::DOUBLE, LogicalType::INTEGER};
-		description.description = FunctionBuilder::RemoveIndentAndTrailingWhitespace(DOC_DESCRIPTION);
-		description.examples.push_back(FunctionBuilder::RemoveIndentAndTrailingWhitespace(DOC_EXAMPLE));
-		info.descriptions.push_back(std::move(description));
-
-		loader.RegisterFunction(std::move(info));
-
-		// The tags are not copied from the create info, so set them on the catalog entry instead
-		auto &db = loader.GetDatabaseInstance();
-		auto &catalog = Catalog::GetSystemCatalog(db);
-		auto transaction = CatalogTransaction::GetSystemTransaction(db);
-		auto &schema = catalog.GetSchema(transaction, Identifier::DefaultSchema());
-		auto entry = schema.GetEntry(transaction, CatalogType::WINDOW_FUNCTION_ENTRY, Identifier(NAME));
-		if (!entry) {
-			throw InternalException("Window function \"%s\" not found after registering it", NAME);
-		}
-		auto &func_entry = entry->Cast<FunctionEntry>();
-		func_entry.tags.insert("ext", "spatial");
-		func_entry.tags.insert("category", "cluster");
+		ClusteringWindowFunction<ST_ClusterDBSCAN>::Register(
+		    loader, {{"eps", LogicalType(LogicalType::DOUBLE)}, {"minpoints", LogicalType(LogicalType::INTEGER)}},
+		    DOC_DESCRIPTION, DOC_EXAMPLE);
 	}
 };
 
@@ -1078,6 +964,39 @@ struct ST_ClusterDBSCAN {
 // tasks are scheduled. So the result is deterministic for a given partition order. Clusters are numbered in the order
 // of their first point.
 
+//! The PCG32 generator (XSH-RR, 64-bit state, default stream), which the core RandomEngine also uses, so the initial
+//! centers are the same as before the port
+class Pcg32 {
+public:
+	explicit Pcg32(const uint64_t seed) : state(Bump(seed + INCREMENT)) {
+	}
+
+	//! A random number in [0, 1)
+	double NextRandom() {
+		const auto high = static_cast<uint64_t>(Next());
+		const auto low = static_cast<uint64_t>(Next());
+		return std::ldexp(static_cast<double>((high << 32) | low), -64);
+	}
+
+private:
+	static constexpr uint64_t MULTIPLIER = 6364136223846793005ULL;
+	static constexpr uint64_t INCREMENT = 1442695040888963407ULL;
+
+	static uint64_t Bump(const uint64_t value) {
+		return value * MULTIPLIER + INCREMENT;
+	}
+
+	uint32_t Next() {
+		const auto old = state;
+		state = Bump(state);
+		const auto xorshifted = static_cast<uint32_t>(((old >> 18u) ^ old) >> 27u);
+		const auto rot = static_cast<uint32_t>(old >> 59u);
+		return (xorshifted >> rot) | (xorshifted << ((32u - rot) & 31u));
+	}
+
+	uint64_t state;
+};
+
 struct ST_ClusterKMeans {
 
 	static constexpr auto NAME = "ST_ClusterKMeans";
@@ -1095,31 +1014,22 @@ struct ST_ClusterKMeans {
 	//------------------------------------------------------------------------------------------------------------------
 	// Bind Data
 	//------------------------------------------------------------------------------------------------------------------
-	// There is no serialization for this, which is fine: the function is just bound again when deserializing.
-	class BindData final : public FunctionData {
-	public:
-		explicit BindData(const idx_t cluster_count_p) : cluster_count(cluster_count_p) {
-		}
-
-		unique_ptr<FunctionData> Copy() const override {
-			return make_uniq<BindData>(cluster_count);
-		}
-
-		bool Equals(const FunctionData &other_p) const override {
-			return cluster_count == other_p.Cast<BindData>().cluster_count;
-		}
-
+	struct BindData {
 		//! The number of clusters
-		const idx_t cluster_count;
+		idx_t cluster_count;
+
+		bool operator==(const BindData &other) const {
+			return cluster_count == other.cluster_count;
+		}
 	};
 
-	static unique_ptr<FunctionData> Bind(BindWindowFunctionInput &input) {
+	static void Bind(cxx::WindowFunction::BindInput &input) {
 		// The parameters must be constant
-		const auto cluster_count = input.GetNonNullConstant(1).GetValue<int64_t>();
+		const auto cluster_count = GetNonNullConstant(input, NAME, 1).Get<int64_t>();
 		if (cluster_count < 1) {
 			throw BinderException("%s: k must be larger than 0, got %lld", NAME, cluster_count);
 		}
-		return make_uniq<BindData>(UnsafeNumericCast<idx_t>(cluster_count));
+		input.SetBindData<BindData>(BindData {UnsafeNumericCast<idx_t>(cluster_count)});
 	}
 
 	//------------------------------------------------------------------------------------------------------------------
@@ -1197,10 +1107,9 @@ struct ST_ClusterKMeans {
 	//! A partition, clustered in stages
 	class StagedPartition {
 	public:
-		StagedPartition(Allocator &allocator_p, const BindData &bind_data, const idx_t begin_p, const idx_t end_p)
-		    : allocator(allocator_p), begin(begin_p), end(end_p), max_clusters(bind_data.cluster_count),
-		      points(end_p - begin_p, allocator_p), clusters(end_p - begin_p, allocator_p), centers(allocator_p),
-		      distances(allocator_p), rng(SEED), sums(allocator_p), totals(allocator_p) {
+		StagedPartition(const BindData &bind_data, const idx_t begin_p, const idx_t end_p)
+		    : begin(begin_p), end(end_p), max_clusters(bind_data.cluster_count), points(end_p - begin_p),
+		      clusters(end_p - begin_p), rng(SEED) {
 			D_ASSERT(begin < end);
 
 			load_morsel_count = (Count() + MORSEL_SIZE - 1) / MORSEL_SIZE;
@@ -1247,7 +1156,7 @@ struct ST_ClusterKMeans {
 					return true;
 				}
 				// All the initial centers have been chosen, so the distances are no longer needed
-				distances = TrackedVector<double>(allocator);
+				distances = vector<double>();
 				StartAssigning();
 				task_count = assign_morsel_count;
 				return true;
@@ -1509,8 +1418,6 @@ struct ST_ClusterKMeans {
 		}
 
 	private:
-		Allocator &allocator;
-
 		//! The rows of the partition within the hash group
 		const idx_t begin;
 		const idx_t end;
@@ -1521,9 +1428,9 @@ struct ST_ClusterKMeans {
 		Stage stage = Stage::INIT;
 
 		//! The point of each row
-		TrackedVector<Point> points;
+		vector<Point> points;
 		//! The cluster (center) of each row, or INVALID_INDEX if it is not clustered
-		TrackedVector<idx_t> clusters;
+		vector<idx_t> clusters;
 
 		//! The number of points, and their mass, per (load) morsel
 		idx_t load_morsel_count;
@@ -1531,18 +1438,18 @@ struct ST_ClusterKMeans {
 		vector<double> morsel_masses;
 
 		//! The cluster centers (as many as have been chosen so far)
-		TrackedVector<Center> centers;
+		vector<Center> centers;
 
 		//! The squared distance of each row to its nearest center, while choosing the initial centers
-		TrackedVector<double> distances;
+		vector<double> distances;
 		//! Picks the initial centers
-		RandomEngine rng;
+		Pcg32 rng;
 
 		//! The partial sums of the clusters, per (assign) morsel, and their totals
 		idx_t assign_morsel_size = 0;
 		idx_t assign_morsel_count = 0;
-		TrackedVector<Sum> sums;
-		TrackedVector<Sum> totals;
+		vector<Sum> sums;
+		vector<Sum> totals;
 		//! The number of points that changed their cluster, per (assign) morsel
 		vector<idx_t> morsel_changes;
 		bool has_changes = true;
@@ -1583,35 +1490,8 @@ struct ST_ClusterKMeans {
 	// Register
 	//------------------------------------------------------------------------------------------------------------------
 	static void Register(ExtensionLoader &loader) {
-		auto function = ClusteringWindowFunction<ST_ClusterKMeans>::GetFunction();
-		function.GetSignature()
-		    .AddParameter("geom", LogicalType::GEOMETRY())
-		    .AddParameter("k", LogicalType::INTEGER)
-		    .SetReturnType(LogicalType::BIGINT);
-
-		CreateWindowFunctionInfo info(std::move(function));
-
-		FunctionDescription description;
-		description.parameter_names = {"geom", "k"};
-		description.parameter_types = {LogicalType::GEOMETRY(), LogicalType::INTEGER};
-		description.description = FunctionBuilder::RemoveIndentAndTrailingWhitespace(DOC_DESCRIPTION);
-		description.examples.push_back(FunctionBuilder::RemoveIndentAndTrailingWhitespace(DOC_EXAMPLE));
-		info.descriptions.push_back(std::move(description));
-
-		loader.RegisterFunction(std::move(info));
-
-		// The tags are not copied from the create info, so set them on the catalog entry instead
-		auto &db = loader.GetDatabaseInstance();
-		auto &catalog = Catalog::GetSystemCatalog(db);
-		auto transaction = CatalogTransaction::GetSystemTransaction(db);
-		auto &schema = catalog.GetSchema(transaction, Identifier::DefaultSchema());
-		auto entry = schema.GetEntry(transaction, CatalogType::WINDOW_FUNCTION_ENTRY, Identifier(NAME));
-		if (!entry) {
-			throw InternalException("Window function \"%s\" not found after registering it", NAME);
-		}
-		auto &func_entry = entry->Cast<FunctionEntry>();
-		func_entry.tags.insert("ext", "spatial");
-		func_entry.tags.insert("category", "cluster");
+		ClusteringWindowFunction<ST_ClusterKMeans>::Register(loader, {{"k", LogicalType(LogicalType::INTEGER)}},
+		                                                     DOC_DESCRIPTION, DOC_EXAMPLE);
 	}
 };
 
@@ -1625,4 +1505,4 @@ void RegisterSpatialWindowFunctions(ExtensionLoader &loader) {
 	ST_ClusterKMeans::Register(loader);
 }
 
-} // namespace duckdb
+} // namespace spatial

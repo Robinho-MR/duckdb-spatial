@@ -5,22 +5,11 @@
 #include "spatial/geometry/sgl.hpp"
 #include "spatial/geometry/geometry_serialization.hpp"
 
-#include "duckdb/common/vector_operations/generic_executor.hpp"
-#include "duckdb/logging/logger.hpp"
-#include "duckdb/parser/parsed_data/create_table_function_info.hpp"
-#include "duckdb/execution/expression_executor.hpp"
-#include "duckdb/planner/expression/bound_function_expression.hpp"
-#include "duckdb/common/types/geometry_crs.hpp"
-#include "duckdb/parser/parsed_data/create_coordinate_system_info.hpp"
-#include "duckdb/catalog/catalog.hpp"
-#include "duckdb/catalog/catalog_entry/coordinate_system_catalog_entry.hpp"
-#include "duckdb/catalog/catalog_entry/duck_schema_entry.hpp"
-#include "duckdb/common/exception/binder_exception.hpp"
+#include "spatial/compat/compat_function.hpp"
 
 #include "proj.h"
 #include "geodesic.h"
 #include "sqlite3.h"
-#include "fmt/format.h"
 
 // We embed the whole proj.db in the proj_db.c file, which we then link into the extension binary
 // We can then use the sqlite3 "memvfs" (which we also statically link to) to point to the proj.db database in memory
@@ -43,7 +32,7 @@ struct std::hash<std::pair<std::string, std::string>> {
 	}
 };
 
-namespace duckdb {
+namespace spatial {
 
 namespace {
 
@@ -1541,36 +1530,29 @@ struct DuckDB_Proj_Compiled_Version {
 //======================================================================================================================
 namespace {
 
-class SpatialCoordinateSystemGenerator : public DefaultGenerator {
+//! Serves the EPSG and OGC coordinate systems of the embedded proj.db to the engine's coordinate system catalog
+class SpatialCoordinateSystemProvider final : public cxx::CoordinateSystemProvider {
 private:
-	SchemaCatalogEntry &schema;
 	PJ_CONTEXT *ctx = nullptr;
 	mutex proj_mutex;
 
 public:
-	SpatialCoordinateSystemGenerator(Catalog &catalog, SchemaCatalogEntry &schema)
-	    : DefaultGenerator(catalog), schema(schema) {
+	SpatialCoordinateSystemProvider() {
 		ctx = ProjModule::GetThreadProjContext();
 	}
 
-	~SpatialCoordinateSystemGenerator() override {
+	~SpatialCoordinateSystemProvider() override {
 		if (ctx) {
 			proj_context_destroy(ctx);
 			ctx = nullptr;
 		}
 	}
 
-public:
-	unique_ptr<CatalogEntry> CreateDefaultEntry(ClientContext &context, const Identifier &entry_name) override {
-
-		if (schema.name != DEFAULT_SCHEMA) {
-			return nullptr;
-		}
-
+	std::optional<cxx::CoordinateSystemDefinition> Lookup(std::string_view name) override {
 		// Try to split name by ":"
-		auto parts = StringUtil::Split(entry_name.GetIdentifierName(), ":");
+		auto parts = StringUtil::Split(string(name), ":");
 		if (parts.size() != 2) {
-			return nullptr;
+			return std::nullopt;
 		}
 
 		const auto &auth_name = parts[0];
@@ -1578,7 +1560,7 @@ public:
 
 		// We only support OGC and EPSG for now
 		if (!StringUtil::CIEquals(auth_name, "EPSG") && !StringUtil::CIEquals(auth_name, "OGC")) {
-			return nullptr;
+			return std::nullopt;
 		}
 
 		// Create PJ object
@@ -1586,40 +1568,32 @@ public:
 
 		PJ *crs = proj_create_from_database(ctx, auth_name.c_str(), auth_code.c_str(), PJ_CATEGORY_CRS, false, nullptr);
 		if (!crs) {
-			return nullptr;
+			return std::nullopt;
 		}
 
+		cxx::CoordinateSystemDefinition result;
+		result.auth_name = auth_name;
+		result.code = auth_code;
+
 		// Export to WKT2_2019
-		string wkt_text;
 		static const char *const options[] = {"MULTILINE=NO", nullptr};
 		const auto wkt = proj_as_wkt(ctx, crs, PJ_WKT2_2019, options);
 		if (wkt) {
-			wkt_text = wkt;
+			result.wkt2 = wkt;
 		}
 
 		// Export to PROJJSON
-		string projjson_text;
 		const auto pj_json = proj_as_projjson(ctx, crs, options);
 		if (pj_json) {
-			projjson_text = pj_json;
+			result.projjson = pj_json;
 		}
 
 		proj_destroy(crs);
-
-		auto info = CreateCoordinateSystemInfo(entry_name, auth_name, auth_code, projjson_text, wkt_text);
-		info.on_conflict = OnCreateConflict::IGNORE_ON_CONFLICT;
-
-		auto result = make_uniq<CoordinateSystemCatalogEntry>(catalog, schema, info);
-		return std::move(result);
+		return result;
 	}
 
-	vector<Identifier> GetDefaultEntries() override {
-
-		if (schema.name != DEFAULT_SCHEMA) {
-			return {};
-		}
-
-		vector<Identifier> entries;
+	std::vector<std::string> List() override {
+		vector<string> entries;
 
 		auto scan_authority = [&](const char *auth) {
 			int ncrs = 0;
@@ -1650,15 +1624,7 @@ public:
 	}
 
 	static void Register(ExtensionLoader &loader) {
-
-		auto &db = loader.GetDatabaseInstance();
-		auto system_transaction = CatalogTransaction::GetSystemTransaction(db);
-		auto &catalog = Catalog::GetSystemCatalog(db);
-		auto &schema = catalog.GetSchema(system_transaction, Identifier::DefaultSchema());
-		auto &duck_schema = schema.Cast<DuckSchemaEntry>();
-
-		auto &set = duck_schema.GetCatalogSet(CatalogType::COORDINATE_SYSTEM_ENTRY);
-		set.SetDefaultGenerator(make_uniq<SpatialCoordinateSystemGenerator>(catalog, schema));
+		loader.GetExtension().Register(make_uniq<SpatialCoordinateSystemProvider>());
 	}
 };
 
@@ -1756,7 +1722,7 @@ void RegisterProjModule(ExtensionLoader &loader) {
 	DuckDB_Proj_Version::Register(loader);
 	DuckDB_Proj_Compiled_Version::Register(loader);
 
-	SpatialCoordinateSystemGenerator::Register(loader);
+	SpatialCoordinateSystemProvider::Register(loader);
 }
 
-} // namespace duckdb
+} // namespace spatial

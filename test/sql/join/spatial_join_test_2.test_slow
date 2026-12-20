@@ -40,7 +40,7 @@ FROM generate_series(0, 1000, 100) r1(x), generate_series(0, 1000, 100) r2(y);
 
 # Now disable the spatial join
 statement ok
-set disabled_optimizers='extension';
+SET enable_overlap_join=false;
 
 query II
 EXPLAIN SELECT count(*) FROM t1 JOIN t2 ON st_intersects(t1.g, t2.g);

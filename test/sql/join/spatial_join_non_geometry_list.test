@@ -58,4 +58,4 @@ SELECT count(*) FROM lhs, rhs WHERE ST_Intersects(lhs.geom, rhs.geom);
 query II
 EXPLAIN SELECT count(*) FROM lhs, rhs WHERE ST_Intersects(lhs.geom, rhs.geom);
 ----
-physical_plan	<REGEX>:.*SPATIAL_JOIN.*Join Type: INNER.*
+physical_plan	<REGEX>:.*OVERLAP_JOIN.*Join Type: INNER.*

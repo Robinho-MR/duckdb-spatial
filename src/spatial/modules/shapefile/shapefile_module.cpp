@@ -1,18 +1,10 @@
-#include "duckdb/common/vector/map_vector.hpp"
-#include "duckdb/common/vector/struct_vector.hpp"
+#include "spatial/compat/compat_function.hpp"
 #include "spatial/modules/shapefile/shapefile_module.hpp"
 #include "spatial/geometry/geometry_serialization.hpp"
 #include "spatial/geometry/sgl.hpp"
 #include "spatial/spatial_types.hpp"
 #include "spatial/util/function_builder.hpp"
 
-#include "duckdb/common/multi_file/multi_file_reader.hpp"
-#include "duckdb/function/replacement_scan.hpp"
-#include "duckdb/parser/expression/constant_expression.hpp"
-#include "duckdb/parser/expression/function_expression.hpp"
-#include "duckdb/parser/tableref/table_function_ref.hpp"
-
-#include "utf8proc_wrapper.hpp"
 
 #include "shapefil.h"
 
@@ -21,7 +13,7 @@ void SASetupDefaultHooks(SAHooks *hooks) {
 	D_ASSERT(false);
 }
 
-namespace duckdb {
+namespace spatial {
 
 namespace {
 
@@ -119,60 +111,155 @@ struct EncodingUtil {
 };
 
 //======================================================================================================================
+// Misc helpers
+//======================================================================================================================
+// Days since 1970-01-01 of a proleptic Gregorian date
+int32_t DaysFromCivil(int64_t y, int64_t m, int64_t d) {
+	y -= m <= 2;
+	const int64_t era = (y >= 0 ? y : y - 399) / 400;
+	const int64_t yoe = y - era * 400;
+	const int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+	const int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+	return static_cast<int32_t>(era * 146097 + doe - 719468);
+}
+
+bool IsLeapYear(int64_t y) {
+	return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+}
+
+//! Parses an XBase date (YYYYMMDD)
+date_t ParseXBaseDate(const char *value) {
+	int64_t parts[3] = {0, 0, 0};
+	const int widths[3] = {4, 2, 2};
+	idx_t pos = 0;
+	for (int p = 0; p < 3; p++) {
+		for (int i = 0; i < widths[p]; i++) {
+			const auto c = value ? value[pos] : '\0';
+			if (c < '0' || c > '9') {
+				throw ConversionException("Invalid date value in DBF file: \"%s\", expected format is YYYYMMDD",
+				                          value ? value : "");
+			}
+			parts[p] = parts[p] * 10 + (c - '0');
+			pos++;
+		}
+	}
+	static constexpr int64_t DAYS_IN_MONTH[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+	const auto year = parts[0];
+	const auto month = parts[1];
+	const auto day = parts[2];
+	if (month < 1 || month > 12 || day < 1 ||
+	    day > DAYS_IN_MONTH[month - 1] + ((month == 2 && IsLeapYear(year)) ? 1 : 0)) {
+		throw ConversionException("Invalid date value in DBF file: \"%s\"", value);
+	}
+	date_t result;
+	result.days = DaysFromCivil(year, month, day);
+	return result;
+}
+
+bool IsValidUTF8(const char *data, idx_t len) {
+	try {
+		cxx::ValidateUTF8(std::string_view(data, len));
+		return true;
+	} catch (std::exception &) {
+		return false;
+	}
+}
+
+//======================================================================================================================
 // File System Hooks
 //======================================================================================================================
+// shapelib only uses `userData` (the file system) while it opens files, so it may point at a file system handle that
+// is only valid for the duration of the callback opening them. The file handles themselves stay valid across callbacks.
 SAFile DuckDBShapefileOpen(void *userData, const char *filename, const char *access_mode) {
 	try {
-		auto &fs = *static_cast<FileSystem *>(userData);
-		const auto flags = FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS;
-		auto file_handle = fs.OpenFile(filename, flags);
-		if (!file_handle) {
-			return nullptr;
+		auto &fs = *static_cast<cxx::FileSystem *>(userData);
+		const string mode = access_mode ? access_mode : "rb";
+		vector<cxx::FileFlags> flags;
+		if (mode.find('w') != string::npos) {
+			flags = {cxx::FileFlags::WRITE, cxx::FileFlags::FILE_CREATE_NEW};
+			if (mode.find('+') != string::npos) {
+				flags.push_back(cxx::FileFlags::READ);
+			}
+		} else if (mode.find('+') != string::npos) {
+			flags = {cxx::FileFlags::READ, cxx::FileFlags::WRITE};
+		} else {
+			flags = {cxx::FileFlags::READ};
 		}
-		return reinterpret_cast<SAFile>(file_handle.release());
+		auto handle = new cxx::FileHandle(fs.OpenFile(filename, flags));
+		return reinterpret_cast<SAFile>(handle);
 	} catch (...) {
 		return nullptr;
 	}
 }
 
 SAOffset DuckDBShapefileRead(void *p, SAOffset size, SAOffset nmemb, SAFile file) {
-	const auto handle = reinterpret_cast<FileHandle *>(file);
-	const auto read_bytes = handle->Read(p, size * nmemb);
-	return read_bytes / size;
+	try {
+		if (size == 0) {
+			return 0;
+		}
+		const auto handle = reinterpret_cast<cxx::FileHandle *>(file);
+		const idx_t total = size * nmemb;
+		idx_t read = 0;
+		while (read < total) {
+			const auto n = handle->Read(static_cast<char *>(p) + read, total - read);
+			if (n == 0) {
+				break;
+			}
+			read += n;
+		}
+		return read / size;
+	} catch (...) {
+		return 0;
+	}
 }
 
 SAOffset DuckDBShapefileWrite(const void *p, SAOffset size, SAOffset nmemb, SAFile file) {
-	const auto handle = reinterpret_cast<FileHandle *>(file);
-	const auto written_bytes = handle->Write(const_cast<void *>(p), size * nmemb);
-	return written_bytes / size;
+	try {
+		if (size == 0) {
+			return 0;
+		}
+		const auto handle = reinterpret_cast<cxx::FileHandle *>(file);
+		const auto written_bytes = handle->Write(p, size * nmemb);
+		return written_bytes / size;
+	} catch (...) {
+		return 0;
+	}
 }
 
 SAOffset DuckDBShapefileSeek(SAFile file, SAOffset offset, int whence) {
-	const auto file_handle = reinterpret_cast<FileHandle *>(file);
-	switch (whence) {
-	case SEEK_SET:
-		file_handle->Seek(offset);
-		break;
-	case SEEK_CUR:
-		file_handle->Seek(file_handle->SeekPosition() + offset);
-		break;
-	case SEEK_END:
-		file_handle->Seek(file_handle->GetFileSize() + offset);
-		break;
-	default:
-		throw InternalException("Unknown seek type");
+	try {
+		const auto handle = reinterpret_cast<cxx::FileHandle *>(file);
+		switch (whence) {
+		case SEEK_SET:
+			handle->Seek(offset);
+			break;
+		case SEEK_CUR:
+			handle->Seek(handle->Tell() + offset);
+			break;
+		case SEEK_END:
+			handle->Seek(handle->Size() + offset);
+			break;
+		default:
+			return static_cast<SAOffset>(-1);
+		}
+		return 0;
+	} catch (...) {
+		return static_cast<SAOffset>(-1);
 	}
-	return 0;
 }
 
 SAOffset DuckDBShapefileTell(SAFile file) {
-	const auto handle = reinterpret_cast<FileHandle *>(file);
-	return handle->SeekPosition();
+	try {
+		const auto handle = reinterpret_cast<cxx::FileHandle *>(file);
+		return handle->Tell();
+	} catch (...) {
+		return static_cast<SAOffset>(-1);
+	}
 }
 
 int DuckDBShapefileFlush(SAFile file) {
 	try {
-		const auto handle = reinterpret_cast<FileHandle *>(file);
+		const auto handle = reinterpret_cast<cxx::FileHandle *>(file);
 		handle->Sync();
 		return 0;
 	} catch (...) {
@@ -181,29 +268,28 @@ int DuckDBShapefileFlush(SAFile file) {
 }
 
 int DuckDBShapefileClose(SAFile file) {
+	const auto handle = reinterpret_cast<cxx::FileHandle *>(file);
+	int result = 0;
 	try {
-		const auto handle = reinterpret_cast<FileHandle *>(file);
 		handle->Close();
-		delete handle;
-		return 0;
 	} catch (...) {
-		return -1;
+		result = -1;
 	}
+	delete handle;
+	return result;
 }
 
 int DuckDBShapefileRemove(void *userData, const char *filename) {
 	try {
-		auto &fs = *reinterpret_cast<FileSystem *>(userData);
-		const auto flags = FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS;
-		const auto file = fs.OpenFile(filename, flags);
-		if (!file) {
+		auto &fs = *static_cast<cxx::FileSystem *>(userData);
+		const auto stat = fs.Stat(filename);
+		if (!stat) {
 			return -1;
 		}
-		const auto file_type = fs.GetFileType(*file);
-		if (file_type == FileType::FILE_TYPE_DIR) {
+		if (stat->GetType() == cxx::FileType::DIRECTORY) {
 			fs.RemoveDirectory(filename);
 		} else {
-			fs.RemoveFile(filename);
+			fs.Remove(filename);
 		}
 		return 0;
 	} catch (...) {
@@ -212,17 +298,11 @@ int DuckDBShapefileRemove(void *userData, const char *filename) {
 }
 
 void DuckDBShapefileError(const char *message) {
-	// TODO: Fix this?
-	// We cant throw an exception here because the shapefile library is not
-	// exception safe. Instead we should store it somewhere...
-	// Maybe another client context cache?
-
-	// Note that we need to copy the message
-
+	// shapelib is not exception safe, so we cannot throw here: report to stderr as before
 	fprintf(stderr, "%s\n", message);
 }
 
-SAHooks GetDuckDBHooks(FileSystem &fs) {
+SAHooks GetDuckDBHooks(cxx::FileSystem &fs) {
 	SAHooks hooks;
 	hooks.FOpen = DuckDBShapefileOpen;
 	hooks.FRead = DuckDBShapefileRead;
@@ -239,7 +319,7 @@ SAHooks GetDuckDBHooks(FileSystem &fs) {
 	return hooks;
 }
 
-DBFHandlePtr OpenDBFFile(FileSystem &fs, const string &filename) {
+DBFHandlePtr OpenDBFFile(cxx::FileSystem &fs, const string &filename) {
 	const auto hooks = GetDuckDBHooks(fs);
 	const auto handle = DBFOpenLL(filename.c_str(), "rb", &hooks);
 
@@ -250,13 +330,37 @@ DBFHandlePtr OpenDBFFile(FileSystem &fs, const string &filename) {
 	return DBFHandlePtr(handle);
 }
 
-SHPHandlePtr OpenSHPFile(FileSystem &fs, const string &filename) {
+SHPHandlePtr OpenSHPFile(cxx::FileSystem &fs, const string &filename) {
 	const auto hooks = GetDuckDBHooks(fs);
 	const auto handle = SHPOpenLL(filename.c_str(), "rb", &hooks);
 	if (!handle) {
 		throw IOException("Failed to open SHP file %s", filename);
 	}
 	return SHPHandlePtr(handle);
+}
+
+//! Reads the first line of a small text file
+string ReadFirstLine(cxx::FileSystem &fs, const string &path) {
+	auto handle = fs.OpenFile(path, {cxx::FileFlags::READ});
+	string result;
+	char buffer[256];
+	while (true) {
+		const auto n = handle.Read(buffer, sizeof(buffer));
+		if (n == 0) {
+			break;
+		}
+		result.append(buffer, n);
+		const auto newline = result.find('\n');
+		if (newline != string::npos) {
+			result.resize(newline);
+			break;
+		}
+		if (result.size() > 4096) {
+			break;
+		}
+	}
+	StringUtil::Trim(result);
+	return result;
 }
 
 //######################################################################################################################
@@ -275,45 +379,62 @@ struct ST_ReadSHP {
 	//------------------------------------------------------------------------------------------------------------------
 	// Bind
 	//------------------------------------------------------------------------------------------------------------------
-	struct ShapefileBindData final : TableFunctionData {
+	struct ShapefileBindData {
 		string file_name;
-		int shape_count;
-		int shape_type;
-		double min_bound[4];
-		double max_bound[4];
-		AttributeEncoding attribute_encoding;
+		int shape_count = 0;
+		int shape_type = 0;
+		double min_bound[4] = {0, 0, 0, 0};
+		double max_bound[4] = {0, 0, 0, 0};
+		AttributeEncoding attribute_encoding = AttributeEncoding::LATIN1;
 		vector<LogicalType> attribute_types;
-
-		explicit ShapefileBindData(string file_name_p)
-		    : file_name(std::move(file_name_p)), shape_count(0),
-		      shape_type(0), min_bound {0, 0, 0, 0}, max_bound {0, 0, 0, 0},
-		      attribute_encoding(AttributeEncoding::LATIN1) {
-		}
 	};
 
-	static unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &input,
-	                                     vector<LogicalType> &return_types, vector<Identifier> &names) {
+	static AttributeEncoding ParseEncoding(const Value &value) {
+		if (value.IsNull()) {
+			throw InvalidInputException("Invalid encoding NULL");
+		}
+		const auto encoding = StringUtil::Lower(StringValue::Get(value));
+		if (encoding == "utf-8") {
+			return AttributeEncoding::UTF8;
+		}
+		if (encoding == "iso-8859-1") {
+			return AttributeEncoding::LATIN1;
+		}
+		if (encoding == "blob") {
+			return AttributeEncoding::BLOB;
+		}
+		throw InvalidInputException("Invalid encoding %s", encoding.c_str());
+	}
 
-		auto file_name = StringValue::Get(input.inputs[0]);
-		auto result = make_uniq<ShapefileBindData>(file_name);
+	static void Bind(cxx::TableFunction::BindInput &input) {
+		auto &factory = input.GetContext().GetFactory();
+		CurrentFactoryGuard guard(&factory);
+		auto fs = input.GetContext().GetFileSystem();
 
-		auto &fs = FileSystem::GetFileSystem(context);
+		const auto file_value = Value::FromCxx(input.GetConstantArgument(0));
+		if (file_value.IsNull()) {
+			throw InvalidInputException("ST_ReadSHP: the file name must not be NULL");
+		}
+		ShapefileBindData result;
+		result.file_name = StringValue::Get(file_value);
+		const auto &file_name = result.file_name;
+
 		auto shp_handle = OpenSHPFile(fs, file_name);
 
 		// Get info about the geometry
-		SHPGetInfo(shp_handle.get(), &result->shape_count, &result->shape_type, result->min_bound, result->max_bound);
+		SHPGetInfo(shp_handle.get(), &result.shape_count, &result.shape_type, result.min_bound, result.max_bound);
 
 		// Ensure we have a supported shape type
 		auto valid_types = {SHPT_NULL, SHPT_POINT, SHPT_ARC, SHPT_POLYGON, SHPT_MULTIPOINT};
 		bool is_valid_type = false;
 		for (auto type : valid_types) {
-			if (result->shape_type == type) {
+			if (result.shape_type == type) {
 				is_valid_type = true;
 				break;
 			}
 		}
 		if (!is_valid_type) {
-			throw InvalidInputException("Invalid shape type %d", result->shape_type);
+			throw InvalidInputException("Invalid shape type %d", result.shape_type);
 		}
 
 		auto base_name = file_name.substr(0, file_name.find_last_of('.'));
@@ -321,37 +442,22 @@ struct ST_ReadSHP {
 		// A standards compliant shapefile should use ISO-8859-1 encoding for attributes, but it can be overridden
 		// by a .cpg file. So check if there is a .cpg file, if so use that to determine the encoding
 		auto cpg_file = base_name + ".cpg";
-		if (fs.FileExists(cpg_file)) {
-			auto cpg_handle = fs.OpenFile(cpg_file, FileFlags::FILE_FLAGS_READ);
-			auto cpg_type = StringUtil::Lower(cpg_handle->ReadLine());
+		if (fs.Exists(cpg_file)) {
+			auto cpg_type = StringUtil::Lower(ReadFirstLine(fs, cpg_file));
 			if (cpg_type == "utf-8") {
-				result->attribute_encoding = AttributeEncoding::UTF8;
+				result.attribute_encoding = AttributeEncoding::UTF8;
 			} else if (cpg_type == "iso-8859-1") {
-				result->attribute_encoding = AttributeEncoding::LATIN1;
+				result.attribute_encoding = AttributeEncoding::LATIN1;
 			} else {
 				// Otherwise, parse as blob
-				result->attribute_encoding = AttributeEncoding::BLOB;
+				result.attribute_encoding = AttributeEncoding::BLOB;
 			}
 		}
 
-		for (auto &kv : input.named_parameters) {
-			if (kv.first == "encoding") {
-				auto encoding = StringUtil::Lower(StringValue::Get(kv.second));
-				if (encoding == "utf-8") {
-					result->attribute_encoding = AttributeEncoding::UTF8;
-				} else if (encoding == "iso-8859-1") {
-					result->attribute_encoding = AttributeEncoding::LATIN1;
-				} else if (encoding == "blob") {
-					// Otherwise, parse as blob
-					result->attribute_encoding = AttributeEncoding::BLOB;
-				} else {
-					vector<string> candidates = {"utf-8", "iso-8859-1", "blob"};
-					auto msg = StringUtil::CandidatesErrorMessage(candidates, encoding, "encoding");
-					throw InvalidInputException("Invalid encoding %s", encoding.c_str());
-				}
-			}
-			if (kv.first == "spatial_filter_box") {
-				auto filter_box = StructValue::GetChildren(kv.second);
+		// An explicit encoding option overrides the .cpg file
+		if (auto encoding_idx = input.FindArg("encoding")) {
+			if (auto encoding = input.TryGetConstantArgument(*encoding_idx)) {
+				result.attribute_encoding = ParseEncoding(Value::FromCxx(*encoding));
 			}
 		}
 
@@ -359,11 +465,9 @@ struct ST_ReadSHP {
 		// Remove file extension and replace with .dbf
 		auto dbf_handle = OpenDBFFile(fs, base_name + ".dbf");
 
-		// TODO: Try to get the encoding from the dbf if there is no .cpg file
-		// auto code_page = DBFGetCodePage(dbf_handle.get());
-		// if(!has_cpg_file && code_page != 0) { }
-
 		// Then return the attributes
+		vector<string> names;
+		vector<LogicalType> return_types;
 		auto field_count = DBFGetFieldCount(dbf_handle.get());
 		char field_name[12]; // Max field name length is 11 + null terminator
 		int field_width = 0;
@@ -376,7 +480,7 @@ struct ST_ReadSHP {
 			LogicalType type;
 			switch (field_type) {
 			case FTString:
-				type = result->attribute_encoding == AttributeEncoding::BLOB ? LogicalType::BLOB : LogicalType::VARCHAR;
+				type = result.attribute_encoding == AttributeEncoding::BLOB ? LogicalType::BLOB : LogicalType::VARCHAR;
 				break;
 			case FTInteger:
 				type = LogicalType::INTEGER;
@@ -397,44 +501,46 @@ struct ST_ReadSHP {
 				type = LogicalType::BOOLEAN;
 				break;
 			default:
-				throw InvalidInputException("DBF field type %d not supported", field_type);
+				throw InvalidInputException("DBF field type %d not supported", static_cast<int>(field_type));
 			}
 			names.emplace_back(field_name);
 			return_types.push_back(type);
-			result->attribute_types.push_back(type);
+			result.attribute_types.push_back(type);
 		}
 
 		// Always return geometry last
 		return_types.push_back(LogicalType::GEOMETRY());
-		names.push_back("geom");
+		names.emplace_back("geom");
 
 		// Deduplicate field names if necessary
 		for (size_t i = 0; i < names.size(); i++) {
 			idx_t count = 1;
 			for (size_t j = i + 1; j < names.size(); j++) {
 				if (names[i] == names[j]) {
-					names[j] = Identifier(names[j].GetIdentifierName() + "_" + std::to_string(count++));
+					names[j] = names[j] + "_" + std::to_string(count++);
 				}
 			}
 		}
 
-		return std::move(result);
+		for (idx_t i = 0; i < names.size(); i++) {
+			input.AddResultColumn(names[i], return_types[i].ToCxx(factory));
+		}
+
+		// This is the number of shapes in the file: one row per record
+		input.SetCardinality(static_cast<idx_t>(MaxValue(result.shape_count, 0)), true);
+		input.SetBindData<ShapefileBindData>(std::move(result));
 	}
 
 	//------------------------------------------------------------------------------------------------------------------
 	// Init Global
 	//------------------------------------------------------------------------------------------------------------------
-	struct ShapefileGlobalState final : GlobalTableFunctionState {
-		int shape_idx;
+	struct ShapefileGlobalState {
+		atomic<int> shape_idx {0};
 		SHPHandlePtr shp_handle;
 		DBFHandlePtr dbf_handle;
 		ArenaAllocator arena;
-		vector<idx_t> column_ids;
 
-		explicit ShapefileGlobalState(ClientContext &context, const string &file_name, vector<idx_t> column_ids_p)
-		    : shape_idx(0), arena(BufferAllocator::Get(context)), column_ids(std::move(column_ids_p)) {
-			auto &fs = FileSystem::GetFileSystem(context);
-
+		ShapefileGlobalState(cxx::FileSystem &fs, const string &file_name) {
 			shp_handle = OpenSHPFile(fs, file_name);
 
 			// Remove file extension and replace with .dbf
@@ -444,10 +550,10 @@ struct ST_ReadSHP {
 		}
 	};
 
-	static unique_ptr<GlobalTableFunctionState> InitGlobal(ClientContext &context, TableFunctionInitInput &input) {
-		auto &bind_data = input.bind_data->Cast<ShapefileBindData>();
-		auto result = make_uniq<ShapefileGlobalState>(context, bind_data.file_name, input.column_ids);
-		return std::move(result);
+	static void InitGlobal(cxx::TableFunction::InitGlobalInput &input) {
+		auto &bind_data = input.GetBindData<ShapefileBindData>();
+		auto fs = input.GetContext().GetFileSystem();
+		input.SetGlobalState<ShapefileGlobalState>(fs, bind_data.file_name);
 	}
 
 	//------------------------------------------------------------------------------------------------------------------
@@ -637,7 +743,11 @@ struct ST_ReadSHP {
 	static void ConvertGeomLoop(Vector &result, int record_start, idx_t count, SHPHandle &shp_handle,
 	                            ArenaAllocator &arena) {
 		for (idx_t result_idx = 0; result_idx < count; result_idx++) {
-			auto shape = SHPObjectPtr(SHPReadObject(shp_handle, record_start++));
+			const auto record_idx = record_start++;
+			auto shape = SHPObjectPtr(SHPReadObject(shp_handle, record_idx));
+			if (!shape) {
+				throw IOException("Failed to read shape record %d", record_idx);
+			}
 			if (shape->nSHPType == SHPT_NULL) {
 				FlatVector::SetNull(result, result_idx, true);
 				continue;
@@ -662,7 +772,9 @@ struct ST_ReadSHP {
 	                                  ArenaAllocator &arena, int geom_type) {
 		switch (geom_type) {
 		case SHPT_NULL:
-			FlatVector::ValidityMutable(result).SetAllInvalid(count);
+			for (idx_t i = 0; i < count; i++) {
+				FlatVector::SetNull(result, i, true);
+			}
 			break;
 		case SHPT_POINT:
 			ConvertGeomLoop<ConvertPoint>(result, record_start, count, shp_handle, arena);
@@ -718,23 +830,15 @@ struct ST_ReadSHP {
 		using TYPE = date_t;
 		static date_t Convert(Vector &, DBFHandle dbf_handle, int record_idx, int field_idx) {
 			// XBase stores dates as 8-char strings (without separators)
-			// but DuckDB expects a date string with separators.
-			auto value = DBFReadStringAttribute(dbf_handle, record_idx, field_idx);
-			char date_with_separator[11];
-			memcpy(date_with_separator, value, 4);
-			date_with_separator[4] = '-';
-			memcpy(date_with_separator + 5, value + 4, 2);
-			date_with_separator[7] = '-';
-			memcpy(date_with_separator + 8, value + 6, 2);
-			date_with_separator[10] = '\0';
-			return Date::FromString(date_with_separator);
+			return ParseXBaseDate(DBFReadStringAttribute(dbf_handle, record_idx, field_idx));
 		}
 	};
 
 	struct ConvertBooleanAttribute {
 		using TYPE = bool;
 		static bool Convert(Vector &result, DBFHandle dbf_handle, int record_idx, int field_idx) {
-			return *DBFReadLogicalAttribute(dbf_handle, record_idx, field_idx) == 'T';
+			const auto value = DBFReadLogicalAttribute(dbf_handle, record_idx, field_idx);
+			return value && *value == 'T';
 		}
 	};
 
@@ -772,7 +876,7 @@ struct ST_ReadSHP {
 				} else {
 					result_str = StringVector::AddString(result, const_char_ptr_cast(string_bytes));
 				}
-				if (!Utf8Proc::IsValid(result_str.GetDataUnsafe(), result_str.GetSize())) {
+				if (!IsValidUTF8(result_str.GetDataUnsafe(), result_str.GetSize())) {
 					throw InvalidInputException("Could not decode VARCHAR field as valid UTF-8, try passing "
 					                            "encoding='blob' to skip decoding of string attributes");
 				}
@@ -815,102 +919,108 @@ struct ST_ReadSHP {
 	// Execute
 	//------------------------------------------------------------------------------------------------------------------
 
-	static void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
-		auto &bind_data = input.bind_data->Cast<ShapefileBindData>();
-		auto &gstate = input.global_state->Cast<ShapefileGlobalState>();
+	static void Execute(cxx::TableFunction::ExecInput &input) {
+		auto &factory = input.GetContext().GetFactory();
+		CurrentFactoryGuard guard(&factory);
+		auto &bind_data = input.GetBindData<ShapefileBindData>();
+		auto &gstate = input.GetGlobalState<ShapefileGlobalState>();
+
+		DataChunk output;
+		output.InitializeOutput(input.GetOutputChunk());
 
 		// Reset the buffer allocator
 		gstate.arena.Reset();
 
 		// Calculate how many record we can fit in the output
-		const auto output_size = std::min<int>(STANDARD_VECTOR_SIZE, bind_data.shape_count - gstate.shape_idx);
-		const auto record_start = gstate.shape_idx;
+		const auto record_start = gstate.shape_idx.load();
+		const auto max_rows = static_cast<int>(MinValue<idx_t>(output.GetCapacity(), STANDARD_VECTOR_SIZE));
+		const auto output_size = std::min<int>(max_rows, bind_data.shape_count - record_start);
+		if (output_size <= 0) {
+			return;
+		}
+		const auto geom_col_idx = bind_data.attribute_types.size();
 		for (idx_t col_idx = 0; col_idx < output.ColumnCount(); col_idx++) {
 
 			// Projected column indices
-			const auto projected_col_idx = gstate.column_ids[col_idx];
+			const auto projected_col_idx = input.GetColumnIndex(col_idx);
+			if (cxx::TableFunction::IsVirtualColumn(projected_col_idx)) {
+				// Only the row count is needed (e.g. count(*))
+				continue;
+			}
 
 			auto &col_vec = output.data[col_idx];
-			if (col_vec.GetType() == LogicalType::GEOMETRY()) {
-				ConvertGeometryVector(col_vec, record_start, output_size, gstate.shp_handle.get(), gstate.arena,
-				                      bind_data.shape_type);
+			if (projected_col_idx == geom_col_idx) {
+				ConvertGeometryVector(col_vec, record_start, static_cast<idx_t>(output_size), gstate.shp_handle.get(),
+				                      gstate.arena, bind_data.shape_type);
 			} else {
 				// The geometry is always last, so we can use the projected column index directly
 				const auto field_idx = static_cast<int>(projected_col_idx);
-				ConvertAttributeVector(col_vec, record_start, output_size, gstate.dbf_handle.get(), field_idx,
-				                       bind_data.attribute_encoding);
+				ConvertAttributeVector(col_vec, record_start, static_cast<idx_t>(output_size),
+				                       gstate.dbf_handle.get(), field_idx, bind_data.attribute_encoding);
 			}
 		}
 		// Update the shape index
 		gstate.shape_idx += output_size;
 
 		// Set the cardinality of the output
-		output.SetChildCardinality(output_size);
+		output.SetCardinality(static_cast<idx_t>(output_size));
+		output.FinalizeOutput();
 	}
 
 	//------------------------------------------------------------------------------------------------------------------
-	// Progress, Cardinality and Replacement Scans
+	// Progress and Replacement Scans
 	//------------------------------------------------------------------------------------------------------------------
 
-	static double GetProgress(ClientContext &context, const FunctionData *bind_data_p,
-	                          const GlobalTableFunctionState *global_state) {
-
-		auto &gstate = global_state->Cast<ShapefileGlobalState>();
-		auto &bind_data = bind_data_p->Cast<ShapefileBindData>();
-
-		return static_cast<double>(gstate.shape_idx) / static_cast<double>(bind_data.shape_count);
+	static void GetProgress(cxx::TableFunction::ProgressInput &input) {
+		auto gstate = input.TryGetGlobalState<ShapefileGlobalState>();
+		auto &bind_data = input.GetBindData<ShapefileBindData>();
+		if (!gstate || bind_data.shape_count <= 0) {
+			return;
+		}
+		input.SetProgress(static_cast<double>(gstate->shape_idx.load()) / static_cast<double>(bind_data.shape_count));
 	}
 
-	static unique_ptr<NodeStatistics> GetCardinality(ClientContext &context, const FunctionData *data) {
-		auto &bind_data = data->Cast<ShapefileBindData>();
-		auto result = make_uniq<NodeStatistics>();
-
-		// This is the maximum number of shapes in a single file
-		result->has_max_cardinality = true;
-		result->max_cardinality = bind_data.shape_count;
-
-		return result;
-	}
-
-	static unique_ptr<TableRef> GetReplacementScan(ClientContext &context, ReplacementScanInput &input,
-	                                               optional_ptr<ReplacementScanData> data) {
-		auto &table_name = input.table_name;
+	static void GetReplacementScan(cxx::ReplacementScan::Input &input) {
+		const auto name = input.GetName();
+		if (name.GetPartCount() != 1) {
+			return;
+		}
+		const string table_name(name.GetName());
 		// Check if the table name ends with .shp
 		if (!StringUtil::EndsWith(StringUtil::Lower(table_name), ".shp")) {
-			return nullptr;
+			return;
 		}
-
-		auto table_function = make_uniq<TableFunctionRef>();
-		vector<unique_ptr<ParsedExpression>> children;
-		children.push_back(ConstantExpression::FromValue(Value(table_name)));
-		table_function->function = make_uniq<FunctionExpression>("ST_ReadSHP", std::move(children));
-		return std::move(table_function);
+		auto &factory = input.GetContext().GetFactory();
+		input.SetFunctionName("ST_ReadSHP");
+		input.AddArgument(Value(table_name).ToCxx(factory));
 	}
 
 	//------------------------------------------------------------------------------------------------------------------
 	// Register
 	//------------------------------------------------------------------------------------------------------------------
 	static void Register(ExtensionLoader &loader) {
-		FunctionSignature signature;
-		signature.AddParameter("file_name", LogicalType::VARCHAR).WithTypedKwargs("options", [&](TypedKwargs &options) {
-			options.Add("encoding", LogicalType::VARCHAR);
+		auto &factory = loader.GetFactory();
+		const auto varchar = LogicalType(LogicalType::VARCHAR).ToCxx(factory);
+
+		auto read_func = cxx::TableFunction::Create(factory);
+		read_func.SetName("ST_ReadSHP");
+		read_func.WithSignature([&](cxx::FunctionSignature &sig) {
+			sig.AddParameter("file_name", varchar);
+			sig.AddTypedKwarg("options", "encoding", varchar);
 		});
-
-		TableFunction read_func("ST_ReadSHP", std::move(signature), Execute, Bind, InitGlobal);
-		read_func.table_scan_progress = GetProgress;
-		read_func.cardinality = GetCardinality;
-		read_func.projection_pushdown = true;
-		read_func.parallelism = TableFunctionParallelism::SEQUENTIAL;
-		loader.RegisterFunction(read_func);
-
-		InsertionOrderPreservingMap<string> tags;
-		tags.insert("ext", "spatial");
-		FunctionBuilder::AddTableFunctionDocs(loader, "ST_ReadSHP",
-		                                      "Read a Shapefile without relying on the GDAL library", "", tags);
+		read_func.SetBindCallback(Bind);
+		read_func.SetInitGlobalCallback(InitGlobal);
+		read_func.SetExecCallback(Execute);
+		read_func.SetProgressCallback(GetProgress);
+		read_func.SetProjectionPushdown(true);
+		read_func.AddVirtualColumn(cxx::TableFunction::VirtualColumn::EMPTY);
+		read_func.GetDocs().SetDescription("Read a Shapefile without relying on the GDAL library");
+		loader.GetExtension().Register(read_func);
 
 		// Replacement scan
-		auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
-		config.replacement_scans.emplace_back(GetReplacementScan);
+		auto scan = cxx::ReplacementScan::Create(factory);
+		scan.SetCallback(GetReplacementScan);
+		loader.GetExtension().Register(scan);
 	}
 };
 
@@ -945,66 +1055,85 @@ constexpr ShapeTypeEntry shape_type_map[] = {
 
 struct Shapefile_Meta {
 
-	struct ShapeFileMetaBindData final : TableFunctionData {
-		vector<OpenFileInfo> files;
+	struct ShapeFileMetaBindData {
+		vector<string> files;
 	};
 
-	static unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &input,
-	                                     vector<LogicalType> &return_types, vector<Identifier> &names) {
+	static LogicalType ShapeTypeEnum() {
+		vector<string> members;
+		for (auto &entry : shape_type_map) {
+			members.emplace_back(entry.shp_name);
+		}
+		return GeoTypes::CreateEnumType("SHAPE_TYPE", members);
+	}
 
-		auto result = make_uniq<ShapeFileMetaBindData>();
+	static void Bind(cxx::TableFunction::BindInput &input) {
+		auto &factory = input.GetContext().GetFactory();
+		CurrentFactoryGuard guard(&factory);
+		auto fs = input.GetContext().GetFileSystem();
 
-		auto multi_file_reader = MultiFileReader::Create(input.table_function);
-		auto file_list = multi_file_reader->CreateFileList(context, input.inputs[0], FileGlobOptions::ALLOW_EMPTY);
+		ShapeFileMetaBindData result;
 
-		for (auto &file : file_list->Files()) {
-			if (StringUtil::EndsWith(StringUtil::Lower(file.path), ".shp")) {
-				result->files.push_back(file);
+		// Expand the path, or every path of a list, as a glob (no match is not an error)
+		vector<string> patterns;
+		const auto path_value = Value::FromCxx(input.GetConstantArgument(0));
+		if (path_value.type().id() == LogicalTypeId::LIST) {
+			for (auto &child : ListValue::GetChildren(path_value)) {
+				if (child.IsNull()) {
+					throw InvalidInputException("shapefile_meta: the file list must not contain NULL");
+				}
+				patterns.push_back(StringValue::Get(child));
+			}
+		} else if (!path_value.IsNull()) {
+			patterns.push_back(StringValue::Get(path_value));
+		} else {
+			throw InvalidInputException("shapefile_meta: the file name must not be NULL");
+		}
+
+		for (auto &pattern : patterns) {
+			auto matches = fs.Glob(pattern);
+			std::sort(matches.begin(), matches.end());
+			for (auto &file : matches) {
+				if (StringUtil::EndsWith(StringUtil::Lower(file), ".shp")) {
+					result.files.push_back(file);
+				}
 			}
 		}
 
-		auto shape_type_count = sizeof(shape_type_map) / sizeof(ShapeTypeEntry);
-		auto varchar_vector = Vector(LogicalType::VARCHAR, shape_type_count);
-		auto varchar_data = FlatVector::GetDataMutable<string_t>(varchar_vector);
-		for (idx_t i = 0; i < shape_type_count; i++) {
-			auto str = string_t(shape_type_map[i].shp_name);
-			varchar_data[i] = str.IsInlined() ? str : StringVector::AddString(varchar_vector, str);
-		}
-		auto shape_type_enum =
-		    LogicalType::ENUM("SHAPE_TYPE", varchar_vector, shape_type_count).WithAlias("SHAPE_TYPE");
+		input.AddResultColumn("name", LogicalType(LogicalType::VARCHAR).ToCxx(factory));
+		input.AddResultColumn("shape_type", ShapeTypeEnum().ToCxx(factory));
+		input.AddResultColumn("bounds", GeoTypes::BOX_2D().ToCxx(factory));
+		input.AddResultColumn("count", LogicalType(LogicalType::INTEGER).ToCxx(factory));
 
-		return_types.push_back(LogicalType::VARCHAR);
-		return_types.push_back(shape_type_enum);
-		return_types.push_back(GeoTypes::BOX_2D());
-		return_types.push_back(LogicalType::INTEGER);
-		names.push_back("name");
-		names.push_back("shape_type");
-		names.push_back("bounds");
-		names.push_back("count");
-		return std::move(result);
+		input.SetCardinality(result.files.size(), true);
+		input.SetBindData<ShapeFileMetaBindData>(std::move(result));
 	}
 
-	struct ShapeFileMetaGlobalState final : GlobalTableFunctionState {
-		ShapeFileMetaGlobalState() : current_file_idx(0) {
-		}
-		idx_t current_file_idx;
-		vector<OpenFileInfo> files;
+	struct ShapeFileMetaGlobalState {
+		atomic<idx_t> current_file_idx {0};
 	};
 
-	static unique_ptr<GlobalTableFunctionState> InitGlobal(ClientContext &context, TableFunctionInitInput &input) {
-		auto &bind_data = input.bind_data->Cast<ShapeFileMetaBindData>();
-		auto result = make_uniq<ShapeFileMetaGlobalState>();
-
-		result->files = bind_data.files;
-		result->current_file_idx = 0;
-
-		return std::move(result);
+	static void InitGlobal(cxx::TableFunction::InitGlobalInput &input) {
+		input.SetGlobalState<ShapeFileMetaGlobalState>();
 	}
 
-	static void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
-		auto &bind_data = input.bind_data->Cast<ShapeFileMetaBindData>();
-		auto &state = input.global_state->Cast<ShapeFileMetaGlobalState>();
-		auto &fs = FileSystem::GetFileSystem(context);
+	static void Execute(cxx::TableFunction::ExecInput &input) {
+		auto &factory = input.GetContext().GetFactory();
+		CurrentFactoryGuard guard(&factory);
+		auto &bind_data = input.GetBindData<ShapeFileMetaBindData>();
+		auto &state = input.GetGlobalState<ShapeFileMetaGlobalState>();
+		auto fs = input.GetContext().GetFileSystem();
+
+		DataChunk output;
+		output.InitializeOutput(input.GetOutputChunk());
+
+		const auto current_file_idx = state.current_file_idx.load();
+		auto output_count =
+		    MinValue<idx_t>(MinValue<idx_t>(output.GetCapacity(), STANDARD_VECTOR_SIZE),
+		                    bind_data.files.size() - current_file_idx);
+		if (output_count == 0) {
+			return;
+		}
 
 		auto &file_name_vector = output.data[0];
 		auto file_name_data = FlatVector::GetDataMutable<string_t>(file_name_vector);
@@ -1019,25 +1148,22 @@ struct Shapefile_Meta {
 		auto &record_count_vector = output.data[3];
 		auto record_count_data = FlatVector::GetDataMutable<int32_t>(record_count_vector);
 
-		auto output_count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, bind_data.files.size() - state.current_file_idx);
-
 		for (idx_t out_idx = 0; out_idx < output_count; out_idx++) {
-			auto &file = bind_data.files[state.current_file_idx + out_idx];
+			auto &file = bind_data.files[current_file_idx + out_idx];
 
-			auto file_handle = fs.OpenFile(file, FileFlags::FILE_FLAGS_READ);
-			auto shp_handle = OpenSHPFile(fs, file.path);
+			auto shp_handle = OpenSHPFile(fs, file);
 
 			double min_bound[4];
 			double max_bound[4];
 			int shape_type;
 			int record_count;
 			SHPGetInfo(shp_handle.get(), &record_count, &shape_type, min_bound, max_bound);
-			file_name_data[out_idx] = StringVector::AddString(file_name_vector, file.path);
+			file_name_data[out_idx] = StringVector::AddString(file_name_vector, file);
 			shape_type_data[out_idx] = 0;
 			for (size_t shape_type_idx = 0; shape_type_idx < sizeof(shape_type_map) / sizeof(ShapeTypeEntry);
 			     shape_type_idx++) {
 				if (shape_type_map[shape_type_idx].shp_type == shape_type) {
-					shape_type_data[out_idx] = shape_type_idx;
+					shape_type_data[out_idx] = static_cast<uint8_t>(shape_type_idx);
 					break;
 				}
 			}
@@ -1049,35 +1175,36 @@ struct Shapefile_Meta {
 		}
 
 		state.current_file_idx += output_count;
-		FlatVector::SetSize(bounds_vector_children[0], count_t(output_count));
-		FlatVector::SetSize(bounds_vector_children[1], count_t(output_count));
-		FlatVector::SetSize(bounds_vector_children[2], count_t(output_count));
-		FlatVector::SetSize(bounds_vector_children[3], count_t(output_count));
-		output.SetChildCardinality(output_count);
+		output.SetCardinality(output_count);
+		output.FinalizeOutput();
 	}
 
-	static double GetProgress(ClientContext &context, const FunctionData *bind_data,
-	                          const GlobalTableFunctionState *gstate) {
-		auto &state = gstate->Cast<ShapeFileMetaGlobalState>();
-		return static_cast<double>(state.current_file_idx) / static_cast<double>(state.files.size());
-	}
-
-	static unique_ptr<NodeStatistics> GetCardinality(ClientContext &context, const FunctionData *bind_data_p) {
-		auto &bind_data = bind_data_p->Cast<ShapeFileMetaBindData>();
-		auto result = make_uniq<NodeStatistics>();
-		result->has_max_cardinality = true;
-		result->max_cardinality = bind_data.files.size();
-		result->has_estimated_cardinality = true;
-		result->estimated_cardinality = bind_data.files.size();
-		return result;
+	static void GetProgress(cxx::TableFunction::ProgressInput &input) {
+		auto state = input.TryGetGlobalState<ShapeFileMetaGlobalState>();
+		auto &bind_data = input.GetBindData<ShapeFileMetaBindData>();
+		if (!state || bind_data.files.empty()) {
+			return;
+		}
+		input.SetProgress(static_cast<double>(state->current_file_idx.load()) /
+		                  static_cast<double>(bind_data.files.size()));
 	}
 
 	static void Register(ExtensionLoader &loader) {
-		TableFunction meta_func("shapefile_meta", FunctionSignature().AddPositionalOnly("path", LogicalType::VARCHAR),
-		                        Execute, Bind, InitGlobal);
-		meta_func.table_scan_progress = GetProgress;
-		meta_func.cardinality = GetCardinality;
-		loader.RegisterFunction(MultiFileReader::CreateFunctionSet(meta_func));
+		auto &factory = loader.GetFactory();
+		const LogicalType varchar(LogicalType::VARCHAR);
+		// One overload for a single path or glob, one for a list of them
+		for (auto &path_type : {varchar, LogicalType::LIST(varchar)}) {
+			auto meta_func = cxx::TableFunction::Create(factory);
+			meta_func.SetName("shapefile_meta");
+			meta_func.WithSignature([&](cxx::FunctionSignature &sig) {
+				sig.AddParameter("path", path_type.ToCxx(factory), cxx::FunctionParameterKind::POSITIONAL_ONLY);
+			});
+			meta_func.SetBindCallback(Bind);
+			meta_func.SetInitGlobalCallback(InitGlobal);
+			meta_func.SetExecCallback(Execute);
+			meta_func.SetProgressCallback(GetProgress);
+			loader.GetExtension().Register(meta_func);
+		}
 	}
 };
 
@@ -1092,4 +1219,4 @@ void RegisterShapefileModule(ExtensionLoader &loader) {
 	Shapefile_Meta::Register(loader);
 }
 
-} // namespace duckdb
+} // namespace spatial

@@ -1,7 +1,7 @@
 #include "spatial/util/math.hpp"
-#include "duckdb/common/string_util.hpp"
+#include "spatial/compat/compat_function.hpp"
 
-namespace duckdb {
+namespace spatial {
 
 #if SPATIAL_USE_GEOS
 // We've got this exposed upstream, we just need to wait for the next release
@@ -96,4 +96,4 @@ string MathUtil::format_coord(double x, double y, double z, double m) {
 
 #endif
 
-} // namespace duckdb
+} // namespace spatial

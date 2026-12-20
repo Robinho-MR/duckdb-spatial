@@ -28,7 +28,7 @@ SELECT count(*) FROM t1 JOIN t2 ON st_intersects(t1.g, t2.g);
 query II
 EXPLAIN SELECT * FROM t1 JOIN t2 ON st_intersects(t1.g, t2.g);
 ----
-physical_plan	<REGEX>:.*SPATIAL_JOIN.*
+physical_plan	<REGEX>:.*OVERLAP_JOIN.*
 
 query II rowsort result
 SELECT * FROM t1 JOIN t2 ON st_intersects(t1.g, t2.g);
@@ -36,7 +36,7 @@ SELECT * FROM t1 JOIN t2 ON st_intersects(t1.g, t2.g);
 
 # Now disable the optimization
 statement ok
-set disabled_optimizers='extension'
+SET enable_overlap_join=false
 
 query II
 EXPLAIN SELECT * FROM t1 JOIN t2 ON st_intersects(t1.g, t2.g);
